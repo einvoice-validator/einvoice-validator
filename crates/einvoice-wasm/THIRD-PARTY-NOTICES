@@ -24,9 +24,9 @@ Crates (18):
   hybrid-array 0.4.15          MIT
   js-sys 0.3.107               MIT
   memchr 2.8.3                 MIT
-  regex 1.13.1                 MIT
-  regex-automata 0.4.18        MIT
-  regex-syntax 0.8.11          MIT
+  regex 1.13.2                 MIT
+  regex-automata 0.4.19        MIT
+  regex-syntax 0.8.12          MIT
   roxmltree 0.21.2             MIT
   sha2 0.11.1                  MIT
   typenum 1.20.1               MIT
@@ -324,7 +324,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-== regex 1.13.1
+== regex 1.13.2
 Licence: MIT (chosen from MIT OR Apache-2.0)
 Authors: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
 Repository: https://github.com/rust-lang/regex
@@ -357,7 +357,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-== regex-automata 0.4.18
+== regex-automata 0.4.19
 Licence: MIT (chosen from MIT OR Apache-2.0)
 Authors: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
 Repository: https://github.com/rust-lang/regex
@@ -390,7 +390,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-== regex-syntax 0.8.11
+== regex-syntax 0.8.12
 Licence: MIT (chosen from MIT OR Apache-2.0)
 Authors: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
 Repository: https://github.com/rust-lang/regex
