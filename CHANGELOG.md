@@ -51,6 +51,11 @@ against.
   cen,peppol,xrechnung` on one thread, the two builds alternating: the whole job 1.1 %
   longer than before (CPU time 0.8 %; per job from 0 to 3.1 %, CEN CII the most).
 
+### Changed
+
+- Dependencies: `regex` 1.13.2, `webpki-roots` 1.0.12, `nix` 0.31.4 (`xtask` only); the
+  third-party notices of `einvoice-cli` and `einvoice-wasm` regenerated.
+
 ## [0.4.0] - 2026-11-10
 
 Tested against the official rule sets: CEN EN 16931 validation artefacts 1.3.17, Peppol BIS Billing 3.0.22, Factur-X 1.09.2, XRechnung 3.0.2, French e-invoicing rules (FNFE-MPE) 1.4.0.04.

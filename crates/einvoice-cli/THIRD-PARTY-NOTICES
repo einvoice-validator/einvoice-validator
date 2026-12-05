@@ -63,9 +63,9 @@ Crates (70):
   primeorder 0.14.0        MIT
   r-efi 6.0.0              MIT
   rand_core 0.10.1         MIT
-  regex 1.13.1             MIT
-  regex-automata 0.4.18    MIT
-  regex-syntax 0.8.11      MIT
+  regex 1.13.2             MIT
+  regex-automata 0.4.19    MIT
+  regex-syntax 0.8.12      MIT
   rfc6979 0.6.0            MIT
   roxmltree 0.21.2         MIT
   rsa 0.10.0               MIT
@@ -80,7 +80,7 @@ Crates (70):
   typenum 1.20.1           MIT
   universal-hash 0.6.1     MIT
   untrusted 0.9.0          ISC
-  webpki-roots 1.0.11      CDLA-Permissive-2.0
+  webpki-roots 1.0.12      CDLA-Permissive-2.0
   wnaf 0.14.1              MIT
   zeroize 1.9.1            MIT
 
@@ -1749,7 +1749,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-== regex 1.13.1
+== regex 1.13.2
 Licence: MIT (chosen from MIT OR Apache-2.0)
 Authors: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
 Repository: https://github.com/rust-lang/regex
@@ -1782,7 +1782,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-== regex-automata 0.4.18
+== regex-automata 0.4.19
 Licence: MIT (chosen from MIT OR Apache-2.0)
 Authors: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
 Repository: https://github.com/rust-lang/regex
@@ -1815,7 +1815,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-== regex-syntax 0.8.11
+== regex-syntax 0.8.12
 Licence: MIT (chosen from MIT OR Apache-2.0)
 Authors: The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
 Repository: https://github.com/rust-lang/regex
@@ -2285,7 +2285,7 @@ Repository: https://github.com/briansmith/untrusted
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-== webpki-roots 1.0.11
+== webpki-roots 1.0.12
 Licence: CDLA-Permissive-2.0
 Repository: https://github.com/rustls/webpki-roots
 
