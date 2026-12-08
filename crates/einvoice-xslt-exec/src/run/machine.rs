@@ -33,6 +33,7 @@
 //! would add it on its way out, and the frames and the count of invocations go back to
 //! what they were when the run started.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -404,7 +405,7 @@ enum Collect<'e> {
     /// `xsl:value-of` without `select`.
     ValueOf {
         line: u32,
-        separator: Option<String>,
+        separator: Option<Cow<'e, str>>,
     },
     /// `xsl:attribute` without `select`.
     Attribute {

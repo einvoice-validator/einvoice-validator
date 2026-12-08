@@ -29,6 +29,7 @@ mod machine;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 
 use einvoice_xdm::{AtomicType, AtomicValue, DateTime};
@@ -1330,9 +1331,14 @@ impl<'e, 'a> Runtime<'e, 'a> {
         element_name(&text, namespace.as_deref(), namespaces).at(line)
     }
 
-    fn avt(&self, avt: &'e CompiledAvt, state: &State<'_>) -> Result<String> {
-        if let [AvtItem::Text(text)] = avt.0.as_slice() {
-            return Ok(text.to_string());
+    /// The value of an attribute value template: read from the stylesheet when it is
+    /// text alone (the attributes of the `svrl:fired-rule` elements a Schematron writes),
+    /// written otherwise.
+    fn avt(&self, avt: &'e CompiledAvt, state: &State<'_>) -> Result<Cow<'e, str>> {
+        match avt.0.as_slice() {
+            [] => return Ok(Cow::Borrowed("")),
+            [AvtItem::Text(text)] => return Ok(Cow::Borrowed(text)),
+            _ => {}
         }
         let mut out = String::new();
         for item in &avt.0 {
@@ -1343,12 +1349,12 @@ impl<'e, 'a> Runtime<'e, 'a> {
                         if i > 0 {
                             out.push(' ');
                         }
-                        out.push_str(&value.atomize().to_string());
+                        let _ = write!(out, "{}", value.atomize());
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(Cow::Owned(out))
     }
 
     /// The template of the rule of rank `rank` in `mode`, to invoke; `None` when it has

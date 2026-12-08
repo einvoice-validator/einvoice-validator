@@ -77,6 +77,34 @@ against.
   Whole job of `einvoice-validate` on the documents and mutations of the corpus, one thread,
   the two release builds alternating, median of 5 runs: CEN CII 0.644 to 0.484 s, CEN UBL
   1.47 to 1.30 s. The output of every run is unchanged, byte for byte.
+- Fewer allocations while the SVRL report is written and read (#55): `CII_example4.xml` is
+  validated with 1717 allocations instead of 3111, and 166 KiB allocated instead of 258 KiB;
+  `CII_example1.xml` with 2844 instead of 7038, `CII-BR-CO-10-RoundingIssue.xml` with 1528
+  instead of 3052, the CEN UBL `ubl-tc434-example1.xml` with 13521 instead of 15830. A
+  compiled Schematron writes the same few elements over and over, an `svrl:fired-rule` for
+  each rule that fires; what changed, in `einvoice-xslt-exec` and `einvoice-validator`:
+  - the serializer builds each start tag in the buffers of the previous one: the name of the
+    element and the names and values of its attributes are copied into them, where each was
+    a new string (three for a name) and the list of attributes a new vector;
+  - the qualified names of the open elements, which their end tags write, are kept one after
+    the other in one buffer, where each had a string of its own;
+  - an attribute of a literal result element whose value is text alone, such as the
+    `context` of an `svrl:fired-rule`, is read from the stylesheet, where it was copied
+    twice;
+  - the namespace declarations of a start tag that needs no namespace fixup are taken from
+    the namespace nodes of the element without first copying all of them, and sorted
+    without copying each prefix as UTF-16;
+  - the reader of the report in `einvoice-validator` keeps the context of the last fired
+    rule and the id of the last active pattern in buffers it reuses, where it copied them
+    for each element; it copies them only for a finding;
+  - text and attribute values are escaped by copying whole the runs of characters that need
+    no escaping, where they were written one character at a time.
+
+  Whole job of `einvoice-validate --format json` on the documents and mutations of the
+  corpus, one thread, the two release builds alternating, median of 7 runs after a warm-up:
+  CEN CII (832 documents) 0.461 to 0.417 s, CEN UBL (1687 documents) 1.248 to 1.191 s. The
+  JSON output and the SVRL reports (`--format svrl`) of both jobs are unchanged, byte for
+  byte.
 
 ## [0.4.0] - 2026-11-10
 
