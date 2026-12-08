@@ -55,6 +55,28 @@ against.
 
 - Dependencies: `regex` 1.13.2, `webpki-roots` 1.0.12, `nix` 0.31.4 (`xtask` only); the
   third-party notices of `einvoice-cli` and `einvoice-wasm` regenerated.
+- Fewer allocations while the stylesheets run (#55): `CII_example4.xml` of the CEN corpus
+  (11 KB, `cen-cii`) is validated with 3108 allocations instead of 8978, and 258 KiB
+  allocated instead of 489 KiB; the CEN UBL `ubl-tc434-example1.xml` with 15827 instead of
+  31148. What changed, in `einvoice-xpath-eval`:
+  - the string arguments of the built-in functions (`contains`, `starts-with`, `ends-with`,
+    `normalize-space`, `string-length`, `substring`, `translate`, `upper-case`, the regular
+    expression functions and the others) are read in place, from a string literal of the
+    expression, from the text of a node or from the name of a node, where they were copied;
+    so are the arguments of `concat`;
+  - `fn:name()` builds the lexical form `prefix:local` of a name once per document, where it
+    formatted it on every call: the match patterns of the CEN stylesheets such as
+    `//ram:*[ends-with(name(), 'Amount')]` read it for every element;
+  - a function call, a cast, an arithmetic operation or a comparison that gives at most one
+    item is read as it is by the effective boolean value and where one item is expected,
+    without the sequence of one item that held it;
+  - a literal operand of a comparison or an arithmetic operation is read from the expression,
+    not copied; an atomic value is no longer copied when it is atomized; `normalize-space`
+    writes its result in one allocation.
+
+  Whole job of `einvoice-validate` on the documents and mutations of the corpus, one thread,
+  the two release builds alternating, median of 5 runs: CEN CII 0.644 to 0.484 s, CEN UBL
+  1.47 to 1.30 s. The output of every run is unchanged, byte for byte.
 
 ## [0.4.0] - 2026-11-10
 

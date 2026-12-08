@@ -232,6 +232,9 @@ pub struct Document {
     view: TreeView,
     /// The elements by ID (`xml:id`), built by the first call of [`Node::by_id`].
     ids: OnceCell<HashMap<String, u32>>,
+    /// The lexical forms (`prefix:local`) of the prefixed names, by name number, each
+    /// built by the first call of [`Node::lexical_name`] that reads it.
+    lexical_names: OnceCell<Box<[OnceCell<Box<str>>]>>,
 }
 
 /// The kind of tree Saxon-HE 12.10 holds for a document, which decides what `id()` finds
@@ -403,6 +406,7 @@ impl Document {
             searches: Cell::new(0),
             view: self.view,
             ids: OnceCell::new(),
+            lexical_names: OnceCell::new(),
         }
     }
 
@@ -459,6 +463,29 @@ impl Document {
     pub(crate) fn name(&self, index: u32) -> Option<&QName> {
         let name = self.record(index).name;
         (name != NONE).then(|| &self.names[name as usize])
+    }
+
+    /// [`Node::lexical_name`].
+    fn lexical_name(&self, index: u32) -> &str {
+        let id = self.record(index).name;
+        if id == NONE {
+            return "";
+        }
+        let name = &self.names[id as usize];
+        let Some(prefix) = &name.prefix else {
+            return &name.local;
+        };
+        let names = self
+            .lexical_names
+            .get_or_init(|| self.names.iter().map(|_| OnceCell::new()).collect());
+        names[id as usize].get_or_init(|| {
+            // Sized exactly: no spare capacity to trim.
+            let mut lexical = String::with_capacity(prefix.len() + 1 + name.local.len());
+            lexical.push_str(prefix);
+            lexical.push(':');
+            lexical.push_str(&name.local);
+            lexical.into_boxed_str()
+        })
     }
 
     pub(crate) fn parent_index(&self, index: u32) -> Option<u32> {
@@ -834,6 +861,14 @@ impl Node {
     #[must_use]
     pub fn name(&self) -> Option<&QName> {
         self.doc.name(self.index)
+    }
+
+    /// The name as written (`prefix:local`, or the local name without a prefix, as
+    /// [`QName`] displays it), empty for a node without name. The lexical form of a
+    /// prefixed name is built once per document, by the first call that reads it.
+    #[must_use]
+    pub(crate) fn lexical_name(&self) -> &str {
+        self.doc.lexical_name(self.index)
     }
 
     /// The number of the node's name in its document, `None` for a node without name:
@@ -1601,6 +1636,7 @@ impl TreeBuilder {
             searches: Cell::new(0),
             view: self.view,
             ids: OnceCell::new(),
+            lexical_names: OnceCell::new(),
         }))
     }
 }

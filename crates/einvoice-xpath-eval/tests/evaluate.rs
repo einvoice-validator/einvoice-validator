@@ -109,6 +109,93 @@ fn absent_focus() {
     let current = compiled("current()", &xslt).unwrap();
     let error = current.evaluate(&dc, &Context::new()).unwrap_err();
     assert_eq!(error.code(), ErrorCode::Xtde1360);
+    // So does name() read in place, as the argument of a string function.
+    let error = plain("ends-with(name(), 'a')")
+        .evaluate(&dc, &Context::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Xpdy0002);
+}
+
+/// The string arguments read in place (a string literal, the text of a node, `name()`
+/// and its lexical form built once per document) give what the same values give once
+/// atomized (`string(...)`), and the same errors.
+#[test]
+fn string_arguments_read_in_place() {
+    let xml = "<p:r xmlns:p='urn:p' xmlns:q='urn:q' p:a='1' b='2'>\
+               <q:e>t<i>u</i></q:e><q:e/><e/><?pi x?><!--c--></p:r>";
+    let doc = Document::parse(xml, None).unwrap();
+    let dc = DynamicContext::new(&NoHost, clock());
+    let at_root = Context::for_item(Item::Node(doc.root()));
+    let node = |path: &str| -> Node {
+        let items = plain(path).evaluate(&dc, &at_root).unwrap();
+        assert_eq!(items.len(), 1, "{path}");
+        items[0].as_node().unwrap().clone()
+    };
+    let cases = [
+        ("/", ""),
+        ("/*", "p:r"),
+        ("/*/@*[local-name() = 'a']", "p:a"),
+        ("/*/@b", "b"),
+        ("/*/*[1]", "q:e"),
+        ("/*/*[2]", "q:e"),
+        ("/*/*[1]/text()", ""),
+        ("/*/e", "e"),
+        ("/*/processing-instruction()", "pi"),
+        ("/*/comment()", ""),
+    ];
+    // Twice over, the second time from the lexical forms already built.
+    for _ in 0..2 {
+        for (path, name) in cases {
+            let node = node(path);
+            let value = |text: &str| eval_at(text, &node).unwrap();
+            assert_eq!(value("name()"), [name], "{path}");
+            for suffix in ["", "r", "e", ":e", "a"] {
+                let expected = name.ends_with(suffix).to_string();
+                for text in [
+                    format!("ends-with(name(), '{suffix}')"),
+                    format!("ends-with(string(name()), '{suffix}')"),
+                    format!("if (ends-with(name(), '{suffix}')) then 'true' else 'false'"),
+                ] {
+                    assert_eq!(value(&text), [expected.as_str()], "{path}: {text}");
+                }
+            }
+            let length = name.chars().count().to_string();
+            assert_eq!(value("string-length(name())"), [length.as_str()], "{path}");
+            assert_eq!(
+                value("concat('[', name(), '|', ., ']')"),
+                value("concat('[', string(name()), '|', string(.), ']')"),
+                "{path}"
+            );
+            assert_eq!(
+                value("normalize-space(.)"),
+                value("normalize-space(string(.))"),
+                "{path}"
+            );
+            assert_eq!(
+                value("contains(., 'u')"),
+                value("contains(string(.), 'u')"),
+                "{path}"
+            );
+        }
+    }
+    let r = node("/*");
+    // The errors of name() and of its argument, read in place or not.
+    for text in [
+        "ends-with(name(1), 'a')",
+        "ends-with(name(*), 'a')",
+        "contains(1, 'a')",
+    ] {
+        assert_eq!(eval_at(text, &r), Err(ErrorCode::Xpty0004), "{text}");
+    }
+    assert_eq!(
+        eval_at("ends-with(name(()), '')", &r).unwrap(),
+        ["true"],
+        "name of the empty sequence"
+    );
+    // A literal of a string type, read from the expression; any other value is a type
+    // error.
+    assert_eq!(eval_at("starts-with('abc', 'ab')", &r).unwrap(), ["true"]);
+    assert_eq!(eval_at("upper-case(2)", &r), Err(ErrorCode::Xpty0004));
 }
 
 #[test]
