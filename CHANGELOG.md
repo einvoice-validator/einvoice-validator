@@ -105,6 +105,33 @@ against.
   CEN CII (832 documents) 0.461 to 0.417 s, CEN UBL (1687 documents) 1.248 to 1.191 s. The
   JSON output and the SVRL reports (`--format svrl`) of both jobs are unchanged, byte for
   byte.
+- The text of a document is read once less (#55). The check of the XML and of the schema
+  counts the nodes and the text of the tree as it reads the document, and the tree is then
+  built in one pass over the text, where it took a pass to count and one to build. The tree
+  is built once per validation and shared by the `match` expressions that select the
+  scenario and by every stylesheet, where the selection and each stylesheet parsed the text
+  again: a validation with the CEN rule sets reads the text twice instead of three times,
+  one with a KoSIT rule set that selects among scenarios and runs two stylesheets, twice
+  instead of seven times. Two things follow: the `match` expressions of the scenarios see
+  the URI of the document as the base URI of its nodes, as the stylesheets do, where they
+  saw none; and the document number in `generate-id()` is the same for the selection and
+  every stylesheet of a validation, as when the KoSIT validator runs them all on one tree.
+
+  `CII_example4.xml` is validated with 1705 allocations instead of 1714. Whole job of
+  `einvoice-validate` on the documents and mutations of the corpus and the official
+  examples, one thread, the two release builds alternating, median of 9 runs after a
+  warm-up: CEN CII (832 documents) 0.426 to 0.405 s, CEN UBL (1656 documents) 1.169 to
+  1.148 s. The JSON output of both jobs is unchanged, byte for byte. The KoSIT rule sets,
+  whose validations read the text the most times, were not measured.
+
+### Added
+
+- `einvoice_xpath_eval::TreeSizes`, which counts the nodes and the text of the tree of a
+  document from the events of a reader; `Document::parse_sized`, which builds the tree in
+  one pass from those sizes (and counts them again when they are not those of the text);
+  `Document::source_text`, the text a tree keeps when it was given it owned.
+- `einvoice_xslt_exec::Executable::transform_compact_parsed`, the transformation of a tree
+  already built, which several stylesheets can share.
 
 ## [0.4.0] - 2026-11-10
 

@@ -2,11 +2,12 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use einvoice_xpath_eval::{
     Clock, CompiledExpr, Context, DEFAULT_MAX_DEPTH, Document, DynamicContext, ErrorCode, Item,
-    LimitExceeded, NoHost, SimpleStaticContext,
+    LimitExceeded, NoHost, SimpleStaticContext, TreeSizes,
 };
 use einvoice_xslt::LoadErrorKind;
 use einvoice_xslt_exec::{
@@ -434,8 +435,8 @@ impl Validator {
 
     /// [`Validator::validate_with`] on a document given as a buffer, which the
     /// validation keeps instead of copying: the buffer becomes the text without a copy,
-    /// and the tree of the last stylesheet refers to it, so that while that stylesheet
-    /// runs the document is in memory once rather than twice. Same report as
+    /// and the tree the stylesheets run on refers to it, so that while they run the
+    /// document is in memory once rather than twice. Same report as
     /// [`Validator::validate_with`]; for a caller that has no further use for the bytes
     /// (a file just read).
     ///
@@ -491,8 +492,10 @@ impl Validator {
         self.validate_text(decode(document)?, options)
     }
 
-    /// The validation of a decoded document: borrowed by the schema and every stylesheet
-    /// but the last, which is given it when it is owned.
+    /// The validation of a decoded document. The text is read twice: once to check it
+    /// (well-formedness, schema, and the sizes of its tree), once to build the tree that
+    /// the `match` expressions of the scenarios and every stylesheet read, which keeps
+    /// the text when it is owned.
     fn validate_text(
         &self,
         text: Cow<'_, str>,
@@ -500,10 +503,24 @@ impl Validator {
     ) -> Result<Report, Error> {
         let selects = self.rule_set.selects_by_scenario();
         let identify = !selects && !self.rule_set.scenarios().is_empty();
-        let checked = check(&text, options.max_depth, self.schema.as_deref(), identify)?;
+        let checked = check(
+            &text,
+            options.max_depth,
+            self.schema.as_deref(),
+            identify,
+            matches!(text, Cow::Owned(_)),
+        )?;
         let schema_errors = checked.schema_errors;
+        let tree = if selects || !self.all.is_empty() {
+            Some(Tree::new(text, &checked.sizes, options.document_uri)?)
+        } else {
+            None
+        };
         let (scenario, run) = if selects {
-            match self.select(&text, options)? {
+            let tree = tree
+                .as_ref()
+                .ok_or_else(|| Error::internal("no tree for the scenarios"))?;
+            match self.select(&tree.document, options)? {
                 Ok(index) => (
                     self.rule_set.scenarios().get(index),
                     self.selections
@@ -521,42 +538,27 @@ impl Validator {
                 self.all.as_ref(),
             )
         };
-        let transform_options = TransformOptions {
-            implicit_timezone: options.clock.map(|c| c.implicit_timezone()),
-            current_date_time: options.clock.map(|c| c.current_date_time()),
-            max_depth: options.max_depth,
-            max_nesting: max_nesting_for_depth(options.max_depth),
-            max_stack: options.max_stack,
-            resolver: Some(&*self.resources),
-            ..TransformOptions::default()
-        };
+        let transform_options = self.transform_options(options);
         let mut stylesheets = Vec::with_capacity(run.len());
-        let count = run.len();
-        // The text, until the last stylesheet is given it.
-        let mut text = Some(text);
-        for (index, &stylesheet) in run.iter().enumerate() {
-            let (Some(entry), Some(executable)) = (
+        for &stylesheet in run {
+            let (Some(entry), Some(executable), Some(tree)) = (
                 self.rule_set.stylesheets().get(stylesheet),
                 self.stylesheets.get(stylesheet),
+                tree.as_ref(),
             ) else {
                 return Err(Error::internal(
                     "a scenario names no stylesheet of the rule set",
                 ));
             };
-            let source = if index + 1 == count {
-                text.take()
-            } else {
-                text.as_deref().map(Cow::Borrowed)
-            }
-            .ok_or_else(|| Error::internal("the document text was given away early"))?;
             // The findings are read as the stylesheet writes its report.
             let mut reader = SvrlReader::new(Severities {
                 fail_closed: options.fail_closed,
                 unflagged_assert: entry.unflagged_assert(),
                 scenario,
             });
-            let result = executable.transform_compact(
-                source,
+            let result = executable.transform_compact_parsed(
+                &tree.document,
+                tree.text(),
                 options.document_uri,
                 &transform_options,
                 &mut reader,
@@ -601,6 +603,20 @@ impl Validator {
         })
     }
 
+    /// The options of the stylesheets' transformations: the clock and the limits of the
+    /// validation, and the resources of the rule set.
+    fn transform_options(&self, options: &ValidateOptions<'_>) -> TransformOptions<'_> {
+        TransformOptions {
+            implicit_timezone: options.clock.map(|c| c.implicit_timezone()),
+            current_date_time: options.clock.map(|c| c.current_date_time()),
+            max_depth: options.max_depth,
+            max_nesting: max_nesting_for_depth(options.max_depth),
+            max_stack: options.max_stack,
+            resolver: Some(&*self.resources),
+            ..TransformOptions::default()
+        }
+    }
+
     /// The report on a document that has no scenario, in a rule set that selects by
     /// scenario.
     fn without_scenario(&self, no_scenario: NoScenario, options: &ValidateOptions<'_>) -> Report {
@@ -634,14 +650,9 @@ impl Validator {
     /// refuses, or a limit, is an error rather than a false.
     fn select(
         &self,
-        text: &str,
+        document: &Rc<Document>,
         options: &ValidateOptions<'_>,
     ) -> Result<Result<usize, NoScenario>, Error> {
-        let document =
-            Document::parse_with_max_depth(text, None, options.max_depth).map_err(|e| {
-                // The XML check accepted the text: two parsers disagree, a bug.
-                Error::internal(format!("the document for the scenarios: {}", e.message()))
-            })?;
         let clock = match options.clock {
             Some(clock) => clock,
             None => system_clock()?,
@@ -1025,6 +1036,42 @@ struct Checked {
     schema_errors: Vec<SchemaError>,
     /// The root element and the specification identifiers, when asked for.
     identification: Identification,
+    /// What the tree of the document needs, counted on the way.
+    sizes: TreeSizes,
+}
+
+/// The tree of a checked document, which the `match` expressions of the scenarios and
+/// every stylesheet read, and its text when the tree does not keep it.
+struct Tree<'t> {
+    document: Rc<Document>,
+    /// The text, when borrowed: an owned text is kept by the tree.
+    borrowed: Option<&'t str>,
+}
+
+impl<'t> Tree<'t> {
+    /// Builds the tree of `text`, whose sizes the check counted, with `base_uri` as the
+    /// base URI of its nodes.
+    fn new(text: Cow<'t, str>, sizes: &TreeSizes, base_uri: Option<&str>) -> Result<Self, Error> {
+        let borrowed = match text {
+            Cow::Borrowed(text) => Some(text),
+            Cow::Owned(_) => None,
+        };
+        let document =
+            Document::parse_sized(text, sizes, base_uri).map_err(|e| match e.limit() {
+                Some(limit) => Error::Limit {
+                    limit,
+                    message: format!("document, {limit}"),
+                },
+                // The XML check accepted the text: two parsers disagree, a bug.
+                None => Error::internal(format!("the tree of the document: {}", e.message())),
+            })?;
+        Ok(Self { document, borrowed })
+    }
+
+    /// The text of the document, for `document()` asked for it by its URI.
+    fn text(&self) -> Option<&str> {
+        self.borrowed.or_else(|| self.document.source_text())
+    }
 }
 
 /// Reads the text once, with the streaming reader of `einvoice-xml`: checks that it is
@@ -1042,9 +1089,11 @@ fn check(
     max_depth: u32,
     schema: Option<&einvoice_xsd::Schema>,
     identify: bool,
+    keep_source: bool,
 ) -> Result<Checked, Error> {
     let mut reader = einvoice_xml::Reader::new(text);
     let mut validation = schema.map(|schema| schema.validation(text));
+    let mut sizes = TreeSizes::new(text, keep_source, max_depth);
     let mut identification = Identification::default();
     let mut depth = 0u32;
     let mut too_deep = None;
@@ -1091,6 +1140,7 @@ fn check(
             einvoice_xml::Event::Text(t) if identify => identification.text(&t.value),
             _ => {}
         }
+        sizes.event(&event);
         if let Some(validation) = &mut validation {
             validation.event(event);
         }
@@ -1108,6 +1158,7 @@ fn check(
     Ok(Checked {
         schema_errors,
         identification,
+        sizes,
     })
 }
 
@@ -1144,12 +1195,12 @@ mod tests {
         max_depth: u32,
         schema: Option<&einvoice_xsd::Schema>,
     ) -> Result<Vec<SchemaError>, Error> {
-        super::check(text, max_depth, schema, false).map(|c| c.schema_errors)
+        super::check(text, max_depth, schema, false, false).map(|c| c.schema_errors)
     }
 
     /// The root element and the specification identifiers the XML check reads.
     fn identify(text: &str) -> (Option<(String, String)>, Vec<String>) {
-        let checked = super::check(text, DEFAULT_MAX_DEPTH, None, true).unwrap();
+        let checked = super::check(text, DEFAULT_MAX_DEPTH, None, true, false).unwrap();
         (
             checked.identification.root,
             checked.identification.identifiers,

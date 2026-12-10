@@ -54,6 +54,22 @@ use crate::sink::{
     element_name,
 };
 
+/// The result of a compact transformation, from its target once the stylesheet ran.
+fn compact_transformation(
+    target: Compact<'_>,
+    warnings: Vec<String>,
+    messages: Vec<String>,
+) -> CompactTransformation {
+    let mut output = target.builder.finish();
+    // The run is over: the room left in the buffers is released.
+    output.shrink_to_fit();
+    CompactTransformation {
+        output,
+        warnings,
+        messages,
+    }
+}
+
 /// Fetches the documents that `document()` asks for, by absolute URI. The engine never
 /// reads files or the network itself.
 pub trait DocumentResolver {
@@ -323,14 +339,39 @@ impl Executable {
         };
         // The pieces are all taken: nothing is left in the writer's buffer.
         let ((_, target), warnings, messages) = self.run(source, base_uri, options, target)?;
-        let mut output = target.builder.finish();
-        // The source tree is dropped: the room left in the buffers is released.
-        output.shrink_to_fit();
-        Ok(CompactTransformation {
-            output,
-            warnings,
-            messages,
-        })
+        Ok(compact_transformation(target, warnings, messages))
+    }
+
+    /// [`Executable::transform_compact`] on a source already parsed, such as a document
+    /// parsed once for several stylesheets: `document` is its tree, parsed with
+    /// `base_uri` as the base URI of its nodes, and `source_text` the text it was parsed
+    /// from, which `document()` parses again when asked for the source document by that
+    /// URI, as Saxon does (an error without it). The maximum depth of the options is
+    /// not checked again: the tree was built under its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Executable::transform_compact`].
+    pub fn transform_compact_parsed(
+        &self,
+        document: &Rc<Document>,
+        source_text: Option<&str>,
+        base_uri: Option<&str>,
+        options: &TransformOptions<'_>,
+        observer: &mut dyn ResultObserver,
+    ) -> std::result::Result<CompactTransformation, TransformError> {
+        let target = Compact {
+            builder: CompactBuilder::default(),
+            observer,
+        };
+        let ((_, target), warnings, messages) = self.run_parsed(
+            document,
+            source_text.map(Cow::Borrowed),
+            base_uri,
+            options,
+            target,
+        )?;
+        Ok(compact_transformation(target, warnings, messages))
     }
 
     /// Runs the stylesheet, its result written to `target`: what
@@ -360,6 +401,22 @@ impl Executable {
                 Some(limit) => TransformError::limit_exceeded(limit),
                 None => TransformError::new("SXXP0003", e.message()),
             })?;
+        self.run_parsed(&document, source_text, base_uri, options, target)
+    }
+
+    /// [`Executable::run`] on the tree of the source.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the writer's result, the warnings and the messages"
+    )]
+    fn run_parsed<'a, T: Target>(
+        &self,
+        document: &Rc<Document>,
+        source_text: Option<Cow<'a, str>>,
+        base_uri: Option<&'a str>,
+        options: &'a TransformOptions<'a>,
+        target: T,
+    ) -> std::result::Result<((String, T), Vec<String>, Vec<String>), TransformError> {
         let mut writer = XmlWriter::new(self.serialization, target);
         let (warnings, messages) = self.execute(
             &document.root(),
