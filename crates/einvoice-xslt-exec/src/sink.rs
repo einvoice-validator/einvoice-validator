@@ -159,16 +159,28 @@ pub struct Serialization {
 /// the default namespace undeclared).
 type Binding = (Option<String>, String);
 
-/// A start tag once its namespaces are fixed up: the element's name, its attributes and
-/// its own namespace nodes.
-type FixedTag = (QName, Vec<(QName, String)>, Vec<Binding>);
+/// Makes `to` a copy of `from` in the room its strings have: a name copied into the
+/// buffers of the name it replaces allocates only when it is longer.
+fn assign_name(to: &mut QName, from: &QName) {
+    to.prefix.clone_from(&from.prefix);
+    to.namespace.clone_from(&from.namespace);
+    to.local.clone_from(&from.local);
+}
 
 /// An element whose start tag is not complete yet: attributes and namespaces may still
 /// come.
+///
+/// [`XmlWriter`] keeps one from each start tag to the next ([`StartTag::reset`]): the
+/// name and the attributes are copied into the buffers of those of the previous start
+/// tag, so that a result written as it is produced, an SVRL report made of the same few
+/// elements over and over, takes no allocation per start tag.
 #[derive(Debug)]
 struct StartTag {
     name: QName,
+    /// The attributes: the first `attribute_count`. Those after them are the attributes
+    /// of a previous start tag, kept for their buffers.
     attributes: Vec<(QName, String)>,
+    attribute_count: usize,
     /// The namespace nodes it was given: those of a literal result element, or all those
     /// of a copied element.
     given: Arc<[NamespaceBinding]>,
@@ -181,9 +193,35 @@ impl StartTag {
         Self {
             name: name.clone(),
             attributes: Vec::new(),
+            attribute_count: 0,
             given: Arc::clone(given),
             added: Vec::new(),
         }
+    }
+
+    /// The start tag of another element, in the buffers of this one.
+    fn reset(&mut self, name: &QName, given: &Arc<[NamespaceBinding]>) {
+        assign_name(&mut self.name, name);
+        self.attribute_count = 0;
+        self.given = Arc::clone(given);
+        self.added.clear();
+    }
+
+    /// The attributes, in the order they were added.
+    fn attributes(&self) -> &[(QName, String)] {
+        &self.attributes[..self.attribute_count]
+    }
+
+    /// The name and the attributes.
+    fn into_parts(self) -> (QName, Vec<(QName, String)>) {
+        let Self {
+            name,
+            mut attributes,
+            attribute_count,
+            ..
+        } = self;
+        attributes.truncate(attribute_count);
+        (name, attributes)
     }
 
     /// The URI the element's own namespace nodes bind `prefix` to.
@@ -225,16 +263,25 @@ impl StartTag {
 
     /// Adds an attribute, replacing one of the same expanded name.
     fn attribute(&mut self, name: &QName, value: &str) {
-        if let Some(existing) = self
-            .attributes
-            .iter_mut()
-            .find(|(n, _)| n.same_expanded_name(name))
+        let count = self.attribute_count;
+        let slot = match self.attributes[..count]
+            .iter()
+            .position(|(n, _)| n.same_expanded_name(name))
         {
-            existing.0 = name.clone();
-            value.clone_into(&mut existing.1);
-        } else {
-            self.attributes.push((name.clone(), value.to_owned()));
-        }
+            Some(existing) => existing,
+            None if count < self.attributes.len() => {
+                self.attribute_count += 1;
+                count
+            }
+            None => {
+                self.attributes.push((name.clone(), value.to_owned()));
+                self.attribute_count += 1;
+                return;
+            }
+        };
+        let (n, v) = &mut self.attributes[slot];
+        assign_name(n, name);
+        value.clone_into(v);
     }
 
     /// The element's own namespace nodes when they are exactly those it was given: no
@@ -259,7 +306,7 @@ impl StartTag {
         {
             return None;
         }
-        for (attribute, _) in &self.attributes {
+        for (attribute, _) in self.attributes() {
             let Some(namespace) = attribute.namespace.as_deref() else {
                 continue;
             };
@@ -278,12 +325,14 @@ impl StartTag {
     /// added) bind it already. A prefix they bind to another namespace is replaced: by the
     /// prefix and `_0` for the element, by the prefix, `_` and the position of the
     /// attribute (from 1) for an attribute. A namespace the element inherits is no
-    /// conflict: the new node overrides it. Returns the name, the attributes and the own
-    /// namespace nodes: those given, then those added, then those of fixup.
-    fn fix(self) -> Result<FixedTag> {
+    /// conflict: the new node overrides it. Renames the prefixes of the name and the
+    /// attributes in place, and returns the own namespace nodes: those given, then those
+    /// added, then those of fixup.
+    fn fix(&mut self) -> Result<Vec<Binding>> {
         let Self {
-            mut name,
-            mut attributes,
+            name,
+            attributes,
+            attribute_count,
             given,
             added,
         } = self;
@@ -292,7 +341,7 @@ impl StartTag {
             .map(|b| (b.prefix.clone(), b.uri.clone()))
             .filter(|(p, _)| !added.iter().any(|(q, _)| q == p))
             .collect();
-        own.extend(added);
+        own.append(added);
         let lookup = |own: &[Binding], prefix: Option<&str>| {
             own.iter()
                 .find(|(p, _)| p.as_deref() == prefix)
@@ -327,7 +376,7 @@ impl StartTag {
                 None => own.push((name.prefix.clone(), uri)),
             }
         }
-        for (seq, (attribute, _)) in (1_usize..).zip(attributes.iter_mut()) {
+        for (seq, (attribute, _)) in (1_usize..).zip(attributes[..*attribute_count].iter_mut()) {
             let Some(namespace) = attribute.namespace.clone() else {
                 continue;
             };
@@ -359,15 +408,15 @@ impl StartTag {
                 None => own.push((Some(prefix), namespace)),
             }
         }
-        Ok((name, attributes, own))
+        Ok(own)
     }
 }
 
 /// One open element of the result.
 #[derive(Debug)]
 struct Open {
-    /// The written qualified name, for the end tag.
-    tag: String,
+    /// Where the written qualified name, for the end tag, starts in [`XmlWriter::tags`].
+    tag: usize,
     /// How many entries of the namespace scope this element added.
     bindings: usize,
     /// The namespace nodes the element was given, when they are its own namespace nodes
@@ -472,13 +521,10 @@ impl Target for Compact<'_> {
 /// (its `NamespaceMap` is sorted): by prefix, the default namespace first, prefixes
 /// compared as Java compares strings (UTF-16 code units).
 fn declaration_order(a: &(Option<String>, String), b: &(Option<String>, String)) -> Ordering {
-    let key = |p: &Option<String>| {
-        p.as_deref()
-            .unwrap_or("")
-            .encode_utf16()
-            .collect::<Vec<u16>>()
-    };
-    key(&a.0).cmp(&key(&b.0))
+    fn key(prefix: Option<&str>) -> std::str::EncodeUtf16<'_> {
+        prefix.unwrap_or("").encode_utf16()
+    }
+    key(a.0.as_deref()).cmp(key(b.0.as_deref()))
 }
 
 /// Writes the final result tree as XML text as it is produced, without building it,
@@ -493,7 +539,12 @@ pub(crate) struct XmlWriter<T> {
     /// elements at the top, as Saxon writes the content of `xsl:message`.
     fragment: bool,
     pending: Option<StartTag>,
+    /// The start tag written last, kept for its buffers: the next one is built in them.
+    spare: Option<StartTag>,
     open: Vec<Open>,
+    /// The written qualified names of the open elements, one after the other, the
+    /// innermost last ([`Open::tag`]).
+    tags: String,
     /// Namespace bindings in scope, innermost last: prefix (`None`: default) and URI.
     scope: Vec<(Option<String>, String)>,
     last_atomic: bool,
@@ -519,7 +570,9 @@ impl<T: Target> XmlWriter<T> {
             settings,
             fragment: false,
             pending: None,
+            spare: None,
             open: Vec::new(),
+            tags: String::new(),
             scope: Vec::new(),
             last_atomic: false,
         }
@@ -563,32 +616,40 @@ impl<T: Target> XmlWriter<T> {
     /// Writes the pending start tag, its namespaces fixed up ([`StartTag::fix`]): the
     /// declarations of the namespace nodes not in scope yet, sorted by prefix, then the
     /// attributes. Bindings in scope that the element lacks are not undeclared (Saxon's
-    /// serializer does not), except the default namespace of an element in none.
+    /// serializer does not), except the default namespace of an element in none. The
+    /// start tag is kept for its buffers ([`XmlWriter::spare`]).
     fn flush(&mut self) -> Result<()> {
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             return Ok(());
         };
         let given = pending.given_unchanged().map(Arc::clone);
-        if given.as_ref().is_some_and(|g| self.all_bound(g)) {
+        let mut declarations: Vec<Binding> = match &given {
             // Fixup would change nothing, and each namespace node of the element is in
             // scope already: no declaration, nothing to copy.
-            let StartTag {
-                name, attributes, ..
-            } = pending;
-            self.write_start_tag(&name, &attributes, &[], given);
-            return Ok(());
-        }
-        let (name, attributes, own) = pending.fix()?;
-        let mut declarations: Vec<Binding> = own
-            .into_iter()
-            .filter(|(prefix, uri)| {
-                prefix.as_deref() != Some("xml")
-                    && self.bound(prefix.as_deref()).unwrap_or("") != uri
-            })
-            .collect();
+            Some(given) if self.all_bound(given) => Vec::new(),
+            // Fixup would change nothing: the namespace nodes given that are not in
+            // scope, without building the list of the element's own.
+            Some(given) => given
+                .iter()
+                .filter(|b| self.undeclared(b.prefix.as_deref(), &b.uri))
+                .map(|b| (b.prefix.clone(), b.uri.clone()))
+                .collect(),
+            None => pending
+                .fix()?
+                .into_iter()
+                .filter(|(prefix, uri)| self.undeclared(prefix.as_deref(), uri))
+                .collect(),
+        };
         declarations.sort_by(declaration_order);
-        self.write_start_tag(&name, &attributes, &declarations, given);
+        self.write_start_tag(&pending.name, pending.attributes(), declarations, given);
+        self.spare = Some(pending);
         Ok(())
+    }
+
+    /// Whether an own namespace node of a start tag is declared in it: its prefix is not
+    /// `xml`, and is not bound to its URI in the scope.
+    fn undeclared(&self, prefix: Option<&str>, uri: &str) -> bool {
+        prefix != Some("xml") && self.bound(prefix).unwrap_or("") != uri
     }
 
     /// Writes a start tag: its namespace declarations (added to the scope), then its
@@ -597,20 +658,18 @@ impl<T: Target> XmlWriter<T> {
         &mut self,
         name: &QName,
         attributes: &[(QName, String)],
-        declarations: &[Binding],
+        declarations: Vec<Binding>,
         given: Option<Arc<[NamespaceBinding]>>,
     ) {
-        let bindings_before = self.scope.len();
-        self.scope.extend(declarations.iter().cloned());
-        let mut tag = String::new();
+        let tag = self.tags.len();
         if let Some(prefix) = &name.prefix {
-            tag.push_str(prefix);
-            tag.push(':');
+            self.tags.push_str(prefix);
+            self.tags.push(':');
         }
-        tag.push_str(&name.local);
+        self.tags.push_str(&name.local);
         self.out.push('<');
-        self.out.push_str(&tag);
-        for (prefix, uri) in declarations {
+        self.out.push_str(&self.tags[tag..]);
+        for (prefix, uri) in &declarations {
             self.out.push_str(" xmlns");
             if let Some(prefix) = prefix {
                 self.out.push(':');
@@ -635,11 +694,12 @@ impl<T: Target> XmlWriter<T> {
         self.target.start_element(name, attributes);
         self.open.push(Open {
             tag,
-            bindings: self.scope.len() - bindings_before,
+            bindings: declarations.len(),
             given,
             has_elements: false,
             has_text: false,
         });
+        self.scope.extend(declarations);
     }
 
     /// Writes the pending start tag, if any, as a piece of its own: content follows, the
@@ -718,7 +778,13 @@ impl<T: Target> Sink for XmlWriter<T> {
         self.flush_tag()?;
         self.last_atomic = false;
         self.before_markup();
-        self.pending = Some(StartTag::new(name, namespaces));
+        self.pending = Some(match self.spare.take() {
+            Some(mut tag) => {
+                tag.reset(name, namespaces);
+                tag
+            }
+            None => StartTag::new(name, namespaces),
+        });
         Ok(())
     }
 
@@ -749,15 +815,15 @@ impl<T: Target> Sink for XmlWriter<T> {
 
     fn end_element(&mut self) -> Result<()> {
         self.last_atomic = false;
-        if let Some(pending) = self.pending.take() {
+        if self.pending.is_some() {
             // An empty element: written as `<name .../>`.
-            self.pending = Some(pending);
             self.flush()?;
             let Some(open) = self.open.pop() else {
                 return err("INTERNAL", "end of an element that is not open");
             };
             self.out.pop();
             self.out.push_str("/>");
+            self.tags.truncate(open.tag);
             self.scope.truncate(self.scope.len() - open.bindings);
             self.target.end_element();
             return self.target.commit(&mut self.out);
@@ -769,8 +835,9 @@ impl<T: Target> Sink for XmlWriter<T> {
             self.indent();
         }
         self.out.push_str("</");
-        self.out.push_str(&open.tag);
+        self.out.push_str(&self.tags[open.tag..]);
         self.out.push('>');
+        self.tags.truncate(open.tag);
         self.scope.truncate(self.scope.len() - open.bindings);
         self.target.end_element();
         self.target.commit(&mut self.out)
@@ -838,32 +905,47 @@ fn push_reference(out: &mut String, c: char) {
 }
 
 fn escape_text(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
-            '\r' => out.push_str("&#xD;"),
-            c if written_as_reference(c) => push_reference(out, c),
-            c => out.push(c),
-        }
-    }
+    escape(out, text, false);
 }
 
 fn escape_attribute(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&#34;"),
-            '\t' => out.push_str("&#x9;"),
-            '\n' => out.push_str("&#xA;"),
-            '\r' => out.push_str("&#xD;"),
-            c if written_as_reference(c) => push_reference(out, c),
-            c => out.push(c),
-        }
+    escape(out, text, true);
+}
+
+/// Writes `text` escaped: `<`, `>`, `&` and carriage returns, and in an attribute value
+/// (`attribute`) quotes, tabs and line ends, as entity or character references, and the
+/// characters [`written_as_reference`] as character references. The runs of characters
+/// between them are copied whole: the text is read byte by byte, as every character to
+/// escape but those of `written_as_reference` is ASCII, and those are the only ones to
+/// start with the bytes 0x7F, 0xC2 (U+0080 to U+009F) or 0xE2 (U+2028), which are never
+/// the continuation of a character.
+fn escape(out: &mut String, text: &str, attribute: bool) {
+    let mut run = 0;
+    for (i, &byte) in text.as_bytes().iter().enumerate() {
+        let entity = match byte {
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'&' => "&amp;",
+            b'\r' => "&#xD;",
+            b'"' if attribute => "&#34;",
+            b'\t' if attribute => "&#x9;",
+            b'\n' if attribute => "&#xA;",
+            0x7f | 0xc2 | 0xe2 => match text[i..].chars().next() {
+                Some(c) if written_as_reference(c) => {
+                    out.push_str(&text[run..i]);
+                    push_reference(out, c);
+                    run = i + c.len_utf8();
+                    continue;
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        out.push_str(&text[run..i]);
+        out.push_str(entity);
+        run = i + 1;
     }
+    out.push_str(&text[run..]);
 }
 
 /// Writes a tree as XML (`root` a document node or any node), with the serialization
@@ -991,24 +1073,21 @@ impl TreeSink {
     /// Adds the pending start tag to the tree: the element, with its namespace entries
     /// ([`child_scope`]); then its attributes.
     fn flush(&mut self) -> Result<()> {
-        let Some((tag, copied)) = self.pending.take() else {
+        let Some((mut tag, copied)) = self.pending.take() else {
             return Ok(());
         };
         let parent = self.scopes.last().cloned();
-        let (name, attributes, scope, entries) = if let Some(given) = tag.given_unchanged() {
+        let (scope, entries) = if let Some(given) = tag.given_unchanged() {
             let given = Arc::clone(given);
-            let (scope, entries) = self.memoized_scope(parent, given, copied);
-            let StartTag {
-                name, attributes, ..
-            } = tag;
-            (name, attributes, scope, entries)
+            self.memoized_scope(parent, given, copied)
         } else {
-            let (name, attributes, own) = tag.fix()?;
+            let own = tag.fix()?;
             let own = own.iter().map(|(p, u)| (p.as_deref(), u.as_str()));
             let parent = parent.as_deref().unwrap_or_default();
             let (scope, entries) = child_scope(parent, own, copied);
-            (name, attributes, scope.into(), entries.into())
+            (scope.into(), entries.into())
         };
+        let (name, attributes) = tag.into_parts();
         self.scopes.push(scope);
         self.builder
             .start_element_with_namespaces(name, entries)
@@ -1561,4 +1640,120 @@ pub(crate) fn element_name(
         namespace,
         local: local.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The escaping as it was written before [`escape`]: character by character.
+    fn escaped_by_character(text: &str, attribute: bool) -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            match c {
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '&' => out.push_str("&amp;"),
+                '\r' => out.push_str("&#xD;"),
+                '"' if attribute => out.push_str("&#34;"),
+                '\t' if attribute => out.push_str("&#x9;"),
+                '\n' if attribute => out.push_str("&#xA;"),
+                c if written_as_reference(c) => push_reference(&mut out, c),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Every character up to U+3000 (those of one, two and three bytes that start with
+    /// the bytes [`escape`] looks at, and their neighbours), alone, between others, at
+    /// the start and at the end of a text, and characters of four bytes.
+    #[test]
+    fn escapes_as_character_by_character() {
+        let mut texts: Vec<String> = Vec::new();
+        for c in ('\0'..='\u{3000}').chain(['\u{fffd}', '\u{10348}', '\u{10ffff}']) {
+            texts.push(c.to_string());
+            texts.push(format!("a{c}"));
+            texts.push(format!("{c}b"));
+            texts.push(format!("ab{c}\u{85}{c}cd\u{2028}"));
+        }
+        texts.push(String::new());
+        texts.push("plain text, nothing to escape".to_owned());
+        texts.push(
+            "<a href=\"x\">\t&amp;\r\n</a>\u{7f}\u{80}\u{9f}\u{a0}\u{2027}\u{2028}\u{2029}€"
+                .to_owned(),
+        );
+        for text in &texts {
+            for attribute in [false, true] {
+                let mut out = String::from("before:");
+                escape(&mut out, text, attribute);
+                assert_eq!(
+                    out,
+                    format!("before:{}", escaped_by_character(text, attribute)),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    fn name(prefix: Option<&str>, namespace: Option<&str>, local: &str) -> QName {
+        QName {
+            prefix: prefix.map(str::to_owned),
+            namespace: namespace.map(str::to_owned),
+            local: local.to_owned(),
+        }
+    }
+
+    /// A start tag built in the buffers of the previous one has its own name and
+    /// attributes only: fewer than before, more than before, one replaced by another of
+    /// the same expanded name, a prefix renamed by fixup.
+    #[test]
+    fn a_start_tag_reuses_the_buffers_of_the_previous_one() {
+        let given: Arc<[NamespaceBinding]> = Arc::from(vec![NamespaceBinding {
+            prefix: Some("p".to_owned()),
+            uri: "urn:p".to_owned(),
+        }]);
+        let none: Arc<[NamespaceBinding]> = Arc::from(Vec::new());
+        let mut writer = XmlWriter::new(
+            Serialization {
+                omit_xml_declaration: true,
+                ..Serialization::default()
+            },
+            WholeText,
+        );
+        let p_a = name(Some("p"), Some("urn:p"), "a");
+        writer.start_element(&p_a, &given).unwrap();
+        for (local, value) in [("x", "1"), ("y", "2"), ("z", "3")] {
+            writer.attribute(&name(None, None, local), value).unwrap();
+        }
+        writer.start_element(&name(None, None, "b"), &none).unwrap();
+        writer
+            .attribute(&name(None, None, "only"), "long value <&>")
+            .unwrap();
+        writer.end_element().unwrap();
+        writer
+            .start_element(&name(Some("p"), Some("urn:p"), "c"), &given)
+            .unwrap();
+        // Replaced: the second value and the second prefix are written.
+        writer
+            .attribute(&name(Some("q"), Some("urn:q"), "r"), "first")
+            .unwrap();
+        writer.attribute(&name(None, None, "s"), "").unwrap();
+        writer
+            .attribute(&name(Some("p"), Some("urn:q"), "r"), "second")
+            .unwrap();
+        for (local, value) in [("t", "4"), ("u", "5"), ("v", "6")] {
+            writer.attribute(&name(None, None, local), value).unwrap();
+        }
+        writer.end_element().unwrap();
+        writer.start_element(&name(None, None, "d"), &none).unwrap();
+        writer.end_element().unwrap();
+        writer.end_element().unwrap();
+        let (text, _) = writer.finish().unwrap();
+        assert_eq!(
+            text,
+            "<p:a xmlns:p=\"urn:p\" x=\"1\" y=\"2\" z=\"3\"><b only=\"long value &lt;&amp;&gt;\"/>\
+             <p:c xmlns:p_1=\"urn:q\" p_1:r=\"second\" s=\"\" t=\"4\" u=\"5\" v=\"6\"/><d/></p:a>"
+        );
+    }
 }

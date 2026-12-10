@@ -1,9 +1,9 @@
 //! The namespace declarations in scope.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use crate::Error;
+use crate::hash::{KeyedMap, KeyedSet};
 
 /// No binding.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -26,16 +26,16 @@ struct Binding<'a> {
 /// [`crate::Limits::namespaces`]).
 pub(crate) struct Scope<'a> {
     bindings: Vec<Binding<'a>>,
-    innermost: HashMap<&'a str, u32>,
-    distinct: HashSet<(&'a str, Cow<'a, str>)>,
+    innermost: KeyedMap<&'a str, u32>,
+    distinct: KeyedSet<(&'a str, Cow<'a, str>)>,
 }
 
 impl<'a> Scope<'a> {
     pub(crate) fn new() -> Self {
         Self {
             bindings: Vec::new(),
-            innermost: HashMap::new(),
-            distinct: HashSet::new(),
+            innermost: KeyedMap::default(),
+            distinct: KeyedSet::default(),
         }
     }
 

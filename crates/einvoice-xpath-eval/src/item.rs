@@ -30,12 +30,16 @@ impl Item {
     pub fn string_value(&self) -> Cow<'_, str> {
         match self {
             Self::Node(node) => node.string_value(),
-            Self::Atomic(value) => match value {
-                AtomicValue::String(s) | AtomicValue::UntypedAtomic(s) | AtomicValue::AnyUri(s) => {
-                    Cow::Borrowed(s)
-                }
-                other => Cow::Owned(other.to_string()),
-            },
+            Self::Atomic(value) => atomic_string_value(value),
+        }
+    }
+
+    /// The atomized value of the item, which it consumes: an atomic value is moved, not
+    /// copied as [`Item::atomize`] copies it.
+    pub(crate) fn into_atomic(self) -> AtomicValue {
+        match self {
+            Self::Node(node) => node.typed_value(),
+            Self::Atomic(value) => value,
         }
     }
 
@@ -58,5 +62,16 @@ impl From<Node> for Item {
 impl From<AtomicValue> for Item {
     fn from(value: AtomicValue) -> Self {
         Self::Atomic(value)
+    }
+}
+
+/// The string value of an atomic value (`fn:string`), borrowed for a value of a string
+/// type.
+pub(crate) fn atomic_string_value(value: &AtomicValue) -> Cow<'_, str> {
+    match value {
+        AtomicValue::String(s) | AtomicValue::UntypedAtomic(s) | AtomicValue::AnyUri(s) => {
+            Cow::Borrowed(s)
+        }
+        other => Cow::Owned(other.to_string()),
     }
 }

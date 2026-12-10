@@ -21,7 +21,7 @@ use crate::context::{Context, DynamicContext, FunctionId};
 use crate::error::{Error, ErrorCode, Result, err};
 use crate::functions::Builtin;
 use crate::item::Item;
-use crate::library::ordinal;
+use crate::library::{Value, ordinal};
 use crate::tree::{Cursor, Document, Node, NodeAxis, NodeKind};
 
 /// A lazily produced sequence.
@@ -193,6 +193,26 @@ pub(crate) fn sort_nodes(mut nodes: Vec<Node>) -> Vec<Item> {
     nodes.into_iter().map(Item::Node).collect()
 }
 
+/// The item of a sequence of at most one, reading at most two; `XPTY0004` when there are
+/// more.
+fn at_most_one(
+    mut items: impl Iterator<Item = Result<Item>>,
+    what: What<'_>,
+) -> Result<Option<Item>> {
+    let Some(first) = items.next() else {
+        return Ok(None);
+    };
+    let first = first?;
+    if let Some(second) = items.next() {
+        second?;
+        return err(
+            ErrorCode::Xpty0004,
+            format!("A sequence of more than one item is not allowed as the {what}"),
+        );
+    }
+    Ok(Some(first))
+}
+
 /// The effective boolean value of a sequence, reading at most two items.
 fn ebv_of(mut items: Iter<'_>) -> Result<bool> {
     match items.next() {
@@ -340,7 +360,7 @@ impl<'a> Run<'a> {
                 function,
                 args,
                 data,
-            } => self.call(*function, args, data, ctx),
+            } => self.call(*function, args, data, ctx).map(Value::into_seq),
             Expr::HostCall { id, args } => self.host_call(*id, args, ctx).map(from_vec),
             Expr::Cast { .. } => self.cast(expr, ctx).map(optional),
             Expr::Negate(..) | Expr::Arithmetic { .. } | Expr::ValueComparison { .. } => {
@@ -511,17 +531,17 @@ impl<'a> Run<'a> {
     /// The atomized operands of a binary atomic operation, `None` as soon as one is
     /// empty.
     #[inline]
-    fn operands(
+    fn operands<'e>(
         &self,
-        lhs: &Expr,
-        rhs: &Expr,
+        lhs: &'e Expr,
+        rhs: &'e Expr,
         what: &str,
         ctx: &Ctx,
-    ) -> Result<Option<(AtomicValue, AtomicValue)>> {
-        let Some(a) = self.atomic_opt(lhs, ctx, What::Operand(true, what))? else {
+    ) -> Result<Option<(Cow<'e, AtomicValue>, Cow<'e, AtomicValue>)>> {
+        let Some(a) = self.atomic_ref(lhs, ctx, What::Operand(true, what))? else {
             return Ok(None);
         };
-        let Some(b) = self.atomic_opt(rhs, ctx, What::Operand(false, what))? else {
+        let Some(b) = self.atomic_ref(rhs, ctx, What::Operand(false, what))? else {
             return Ok(None);
         };
         Ok(Some((a, b)))
@@ -642,6 +662,22 @@ impl<'a> Run<'a> {
                 args,
                 ..
             } => self.ebv(&args[0], ctx),
+            // The other calls, and value comparisons: the value of one item read as it
+            // is, without a sequence to hold it.
+            Expr::Call {
+                function,
+                args,
+                data,
+            } => match self.call(*function, args, data, ctx)? {
+                Value::One(None) => Ok(false),
+                Value::One(Some(Item::Node(_))) => Ok(true),
+                Value::One(Some(Item::Atomic(value))) => Ok(ops::effective_boolean_value(&value)?),
+                Value::Many(items) => ebv_of(from_vec(items)),
+            },
+            Expr::ValueComparison { op, lhs, rhs } => Ok(matches!(
+                self.value_comparison(*op, lhs, rhs, ctx)?,
+                Some(AtomicValue::Boolean(true))
+            )),
             // A sequence of nodes is true when it has one.
             Expr::Step(step) if simple(step) => Ok(Self::first_of_step(step, ctx)?.is_some()),
             _ if walkable(expr, Order::Free) => {
@@ -823,7 +859,7 @@ impl<'a> Run<'a> {
         let Some(first) = values.next() else {
             return Ok(allows_empty);
         };
-        let first = first?.atomize();
+        let first = first?.into_atomic();
         if let Some(second) = values.next() {
             second?;
             return Ok(false);
@@ -908,7 +944,21 @@ impl<'a> Run<'a> {
     where
         'a: 's,
     {
-        Ok(self.seq(expr, ctx)?.map(|item| item.map(|i| i.atomize())))
+        Ok(self.seq(expr, ctx)?.map(|item| item.map(Item::into_atomic)))
+    }
+
+    /// [`Run::atomic_opt`], a literal borrowed from the expression rather than copied.
+    pub(crate) fn atomic_ref<'e>(
+        &self,
+        expr: &'e Expr,
+        ctx: &Ctx,
+        what: What<'_>,
+    ) -> Result<Option<Cow<'e, AtomicValue>>> {
+        if let Expr::Literal(value) = expr {
+            self.dc.check_stack()?;
+            return Ok(Some(Cow::Borrowed(value)));
+        }
+        Ok(self.atomic_opt(expr, ctx, what)?.map(Cow::Owned))
     }
 
     /// At most one item of `expr`, atomized; `XPTY0004` when there are more.
@@ -918,7 +968,7 @@ impl<'a> Run<'a> {
         ctx: &Ctx,
         what: What<'_>,
     ) -> Result<Option<AtomicValue>> {
-        Ok(self.item_opt(expr, ctx, what)?.map(|i| i.atomize()))
+        Ok(self.item_opt(expr, ctx, what)?.map(Item::into_atomic))
     }
 
     /// At most one item of `expr`; `XPTY0004` when there are more.
@@ -936,6 +986,36 @@ impl<'a> Run<'a> {
             Expr::Local(depth) => {
                 self.dc.check_stack()?;
                 return local(ctx, *depth).map(Some);
+            }
+            Expr::Call {
+                function,
+                args,
+                data,
+            } => {
+                self.dc.check_stack()?;
+                return match self.call(*function, args, data, ctx)? {
+                    Value::One(item) => Ok(item),
+                    Value::Many(items) => at_most_one(items.into_iter().map(Ok), what),
+                };
+            }
+            Expr::Cast { .. } => {
+                self.dc.check_stack()?;
+                return Ok(self.cast(expr, ctx)?.map(Item::Atomic));
+            }
+            Expr::Negate(..) | Expr::Arithmetic { .. } | Expr::ValueComparison { .. } => {
+                self.dc.check_stack()?;
+                return Ok(self.atomic_operation(expr, ctx)?.map(Item::Atomic));
+            }
+            Expr::GeneralComparison { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Quantified { .. }
+            | Expr::InstanceOf { .. }
+            | Expr::Castable { .. } => {
+                self.dc.check_stack()?;
+                return Ok(Some(Item::Atomic(AtomicValue::Boolean(
+                    self.ebv(expr, ctx)?,
+                ))));
             }
             Expr::Step(step) if simple(step) => {
                 self.dc.check_stack()?;
@@ -967,19 +1047,7 @@ impl<'a> Run<'a> {
             }
             _ => {}
         }
-        let mut items = self.seq(expr, ctx)?;
-        let Some(first) = items.next() else {
-            return Ok(None);
-        };
-        let first = first?;
-        if let Some(second) = items.next() {
-            second?;
-            return err(
-                ErrorCode::Xpty0004,
-                format!("A sequence of more than one item is not allowed as the {what}"),
-            );
-        }
-        Ok(Some(first))
+        at_most_one(self.seq(expr, ctx)?, what)
     }
 
     fn general_comparison(
@@ -1027,7 +1095,7 @@ impl<'a> Run<'a> {
         rhs: &Expr,
         ctx: &Ctx,
     ) -> Result<bool> {
-        let Some(b) = self.atomic_opt(rhs, ctx, What::Text(GENERAL_OPERAND))? else {
+        let Some(b) = self.atomic_ref(rhs, ctx, What::Text(GENERAL_OPERAND))? else {
             return Ok(false);
         };
         if walkable(lhs, Order::Free) {
@@ -1053,7 +1121,7 @@ impl<'a> Run<'a> {
         rhs: &Expr,
         ctx: &Ctx,
     ) -> Result<bool> {
-        let Some(a) = self.atomic_opt(lhs, ctx, What::Text(GENERAL_OPERAND))? else {
+        let Some(a) = self.atomic_ref(lhs, ctx, What::Text(GENERAL_OPERAND))? else {
             return Ok(false);
         };
         if walkable(rhs, Order::Free) {

@@ -29,6 +29,7 @@ mod machine;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::rc::{Rc, Weak};
 
 use einvoice_xdm::{AtomicType, AtomicValue, DateTime};
@@ -52,6 +53,22 @@ use crate::sink::{
     Compact, SequenceSink, Serialization, Sink, Target, TreeSink, WholeText, XmlWriter, copy_node,
     element_name,
 };
+
+/// The result of a compact transformation, from its target once the stylesheet ran.
+fn compact_transformation(
+    target: Compact<'_>,
+    warnings: Vec<String>,
+    messages: Vec<String>,
+) -> CompactTransformation {
+    let mut output = target.builder.finish();
+    // The run is over: the room left in the buffers is released.
+    output.shrink_to_fit();
+    CompactTransformation {
+        output,
+        warnings,
+        messages,
+    }
+}
 
 /// Fetches the documents that `document()` asks for, by absolute URI. The engine never
 /// reads files or the network itself.
@@ -322,14 +339,39 @@ impl Executable {
         };
         // The pieces are all taken: nothing is left in the writer's buffer.
         let ((_, target), warnings, messages) = self.run(source, base_uri, options, target)?;
-        let mut output = target.builder.finish();
-        // The source tree is dropped: the room left in the buffers is released.
-        output.shrink_to_fit();
-        Ok(CompactTransformation {
-            output,
-            warnings,
-            messages,
-        })
+        Ok(compact_transformation(target, warnings, messages))
+    }
+
+    /// [`Executable::transform_compact`] on a source already parsed, such as a document
+    /// parsed once for several stylesheets: `document` is its tree, parsed with
+    /// `base_uri` as the base URI of its nodes, and `source_text` the text it was parsed
+    /// from, which `document()` parses again when asked for the source document by that
+    /// URI, as Saxon does (an error without it). The maximum depth of the options is
+    /// not checked again: the tree was built under its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Executable::transform_compact`].
+    pub fn transform_compact_parsed(
+        &self,
+        document: &Rc<Document>,
+        source_text: Option<&str>,
+        base_uri: Option<&str>,
+        options: &TransformOptions<'_>,
+        observer: &mut dyn ResultObserver,
+    ) -> std::result::Result<CompactTransformation, TransformError> {
+        let target = Compact {
+            builder: CompactBuilder::default(),
+            observer,
+        };
+        let ((_, target), warnings, messages) = self.run_parsed(
+            document,
+            source_text.map(Cow::Borrowed),
+            base_uri,
+            options,
+            target,
+        )?;
+        Ok(compact_transformation(target, warnings, messages))
     }
 
     /// Runs the stylesheet, its result written to `target`: what
@@ -359,6 +401,22 @@ impl Executable {
                 Some(limit) => TransformError::limit_exceeded(limit),
                 None => TransformError::new("SXXP0003", e.message()),
             })?;
+        self.run_parsed(&document, source_text, base_uri, options, target)
+    }
+
+    /// [`Executable::run`] on the tree of the source.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the writer's result, the warnings and the messages"
+    )]
+    fn run_parsed<'a, T: Target>(
+        &self,
+        document: &Rc<Document>,
+        source_text: Option<Cow<'a, str>>,
+        base_uri: Option<&'a str>,
+        options: &'a TransformOptions<'a>,
+        target: T,
+    ) -> std::result::Result<((String, T), Vec<String>, Vec<String>), TransformError> {
         let mut writer = XmlWriter::new(self.serialization, target);
         let (warnings, messages) = self.execute(
             &document.root(),
@@ -1330,9 +1388,14 @@ impl<'e, 'a> Runtime<'e, 'a> {
         element_name(&text, namespace.as_deref(), namespaces).at(line)
     }
 
-    fn avt(&self, avt: &'e CompiledAvt, state: &State<'_>) -> Result<String> {
-        if let [AvtItem::Text(text)] = avt.0.as_slice() {
-            return Ok(text.to_string());
+    /// The value of an attribute value template: read from the stylesheet when it is
+    /// text alone (the attributes of the `svrl:fired-rule` elements a Schematron writes),
+    /// written otherwise.
+    fn avt(&self, avt: &'e CompiledAvt, state: &State<'_>) -> Result<Cow<'e, str>> {
+        match avt.0.as_slice() {
+            [] => return Ok(Cow::Borrowed("")),
+            [AvtItem::Text(text)] => return Ok(Cow::Borrowed(text)),
+            _ => {}
         }
         let mut out = String::new();
         for item in &avt.0 {
@@ -1343,12 +1406,12 @@ impl<'e, 'a> Runtime<'e, 'a> {
                         if i > 0 {
                             out.push(' ');
                         }
-                        out.push_str(&value.atomize().to_string());
+                        let _ = write!(out, "{}", value.atomize());
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(Cow::Owned(out))
     }
 
     /// The template of the rule of rank `rank` in `mode`, to invoke; `None` when it has

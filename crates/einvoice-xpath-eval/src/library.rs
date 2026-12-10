@@ -2,6 +2,7 @@
 //! function conversion rules (atomization, `xs:untypedAtomic` cast to the expected type,
 //! numeric promotion, cardinality checks) and the error codes Saxon raises.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use crate::compile::{CallData, Expr};
 use crate::error::{Error, ErrorCode, Result, err};
 use crate::eval::{Ctx, Iter, Order, Run, What, from_vec, once, sort_nodes, walkable};
 use crate::functions::Builtin;
-use crate::item::Item;
+use crate::item::{Item, atomic_string_value};
 use crate::tree::{Node, NodeKind};
 
 pub(crate) const fn ordinal(n: usize) -> &'static str {
@@ -23,11 +24,32 @@ pub(crate) const fn ordinal(n: usize) -> &'static str {
     }
 }
 
-fn atomic<'s>(value: AtomicValue) -> Iter<'s> {
-    once(Item::Atomic(value))
+/// What a call to a built-in function gives: at most one item, held as it is, or the
+/// items of a sequence. [`Run::item_opt`] and the effective boolean value read one item
+/// in place, without the sequence [`Run::seq`] makes of it.
+pub(crate) enum Value {
+    /// The empty sequence, or one item.
+    One(Option<Item>),
+    /// A sequence of any length.
+    Many(Vec<Item>),
 }
 
-fn string<'s>(value: String) -> Iter<'s> {
+impl Value {
+    /// The value as a sequence.
+    pub(crate) fn into_seq<'s>(self) -> Iter<'s> {
+        match self {
+            Self::One(Some(item)) => once(item),
+            Self::One(None) => Box::new(std::iter::empty()),
+            Self::Many(items) => from_vec(items),
+        }
+    }
+}
+
+fn atomic(value: AtomicValue) -> Value {
+    Value::One(Some(Item::Atomic(value)))
+}
+
+fn string(value: String) -> Value {
     atomic(AtomicValue::String(value))
 }
 
@@ -35,16 +57,58 @@ fn integer(value: usize) -> AtomicValue {
     AtomicValue::Integer(Integer::from(i64::try_from(value).unwrap_or(i64::MAX)))
 }
 
-fn empty<'s>() -> Iter<'s> {
-    Box::new(std::iter::empty())
+const fn empty() -> Value {
+    Value::One(None)
 }
 
 /// `fn:normalize-space`: XML whitespace trimmed, inner runs collapsed to one space.
 fn normalize_space(text: &str) -> String {
-    text.split([' ', '\t', '\r', '\n'])
+    let mut out = String::with_capacity(text.len());
+    for word in text
+        .split([' ', '\t', '\r', '\n'])
         .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// The value of an `xs:string?` argument, read in place where it can be: from a string
+/// literal of the expression, from the text of a node or from the name of a node
+/// (`fn:name()`), without the copy that atomizing it would make.
+enum StringArg<'e> {
+    /// The empty sequence (the empty string), or a string literal of the expression.
+    Borrowed(&'e str),
+    /// An atomic value of a string type.
+    Owned(String),
+    /// A node: its string value.
+    Text(Node),
+    /// The node of `fn:name()`: its name as written.
+    Name(Node),
+}
+
+impl StringArg<'_> {
+    /// The string.
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Borrowed(text) => Cow::Borrowed(text),
+            Self::Owned(text) => Cow::Borrowed(text),
+            Self::Text(node) => node.string_value(),
+            Self::Name(node) => Cow::Borrowed(node.lexical_name()),
+        }
+    }
+}
+
+/// Whether `fn:name` and `fn:local-name` give the name of the node: the other nodes have
+/// none.
+fn has_name(node: &Node) -> bool {
+    matches!(
+        node.kind(),
+        NodeKind::Element | NodeKind::Attribute | NodeKind::ProcessingInstruction
+    )
 }
 
 /// `fn:round` of a double, as `fn:substring` uses it.
@@ -132,21 +196,18 @@ fn distinct_equal(a: &AtomicValue, b: &AtomicValue, implicit_timezone: i16) -> b
     ops::value_compare(a, ops::ComparisonOp::Equal, b, implicit_timezone).unwrap_or(false)
 }
 
-impl<'a> Run<'a> {
+impl Run<'_> {
     /// A call to a built-in function. The functions are evaluated in groups, each by a
     /// function of its own, so that a call nested in the argument of another holds only
     /// what its group needs on the call stack (that of a debug build keeps every local of
     /// a function).
-    pub(crate) fn call<'s>(
-        &'s self,
+    pub(crate) fn call(
+        &self,
         function: Builtin,
-        args: &'s [Expr],
-        data: &'s CallData,
+        args: &[Expr],
+        data: &CallData,
         ctx: &Ctx,
-    ) -> Result<Iter<'s>>
-    where
-        'a: 's,
-    {
+    ) -> Result<Value> {
         match function {
             Builtin::Not
             | Builtin::True
@@ -183,7 +244,7 @@ impl<'a> Run<'a> {
             | Builtin::Root
             | Builtin::BaseUri
             | Builtin::GenerateId => self.node_function(function, args, ctx),
-            Builtin::Id => Ok(from_vec(self.id(args, ctx)?)),
+            Builtin::Id => Ok(Value::Many(self.id(args, ctx)?)),
             Builtin::ElementAvailable | Builtin::FunctionAvailable => match data {
                 CallData::Available(answer) => Ok(boolean(*answer)),
                 _ => err(ErrorCode::Internal, "an availability without its answer"),
@@ -219,15 +280,7 @@ impl<'a> Run<'a> {
     /// `count`, `sum`, `reverse`, `distinct-values`, `string-join`: functions of a whole
     /// sequence.
     #[inline]
-    fn sequence_function<'s>(
-        &'s self,
-        function: Builtin,
-        args: &'s [Expr],
-        ctx: &Ctx,
-    ) -> Result<Iter<'s>>
-    where
-        'a: 's,
-    {
+    fn sequence_function(&self, function: Builtin, args: &[Expr], ctx: &Ctx) -> Result<Value> {
         Ok(match function {
             Builtin::Count if walkable(&args[0], Order::Kept) => {
                 let mut count = 0;
@@ -249,9 +302,9 @@ impl<'a> Run<'a> {
             Builtin::Reverse => {
                 let mut items = self.seq(&args[0], ctx)?.collect::<Result<Vec<_>>>()?;
                 items.reverse();
-                from_vec(items)
+                Value::Many(items)
             }
-            Builtin::DistinctValues => from_vec(self.distinct_values(&args[0], ctx)?),
+            Builtin::DistinctValues => Value::Many(self.distinct_values(&args[0], ctx)?),
             _ => {
                 let mut parts = Vec::new();
                 for value in self.atomized(&args[0], ctx)? {
@@ -274,15 +327,15 @@ impl<'a> Run<'a> {
     /// `normalize-space`, `string-length`, `string`, `number`, `upper-case`, `round`,
     /// `abs`: functions of one value.
     #[inline]
-    fn value_function<'s>(&self, function: Builtin, args: &[Expr], ctx: &Ctx) -> Result<Iter<'s>> {
+    fn value_function(&self, function: Builtin, args: &[Expr], ctx: &Ctx) -> Result<Value> {
         let f = function.name();
         Ok(match function {
             Builtin::NormalizeSpace => {
-                string(normalize_space(&self.string_or_focus(args, ctx, f)?))
+                string(normalize_space(&self.string_or_focus(args, ctx, f)?.text()))
             }
-            Builtin::StringLength => {
-                atomic(integer(self.string_or_focus(args, ctx, f)?.chars().count()))
-            }
+            Builtin::StringLength => atomic(integer(
+                self.string_or_focus(args, ctx, f)?.text().chars().count(),
+            )),
             Builtin::String => string(match args.first() {
                 None => focus_item(ctx, f)?.string_value().into_owned(),
                 Some(arg) => self
@@ -292,14 +345,16 @@ impl<'a> Run<'a> {
             }),
             Builtin::Number => {
                 let value = match args.first() {
-                    None => Some(focus_item(ctx, f)?.atomize()),
+                    None => Some(focus_item(ctx, f)?.into_atomic()),
                     Some(arg) => self.atomic_opt(arg, ctx, What::Argument(0, f))?,
                 };
                 atomic(AtomicValue::Double(
                     value.map_or(f64::NAN, |v| ops::number(&v)),
                 ))
             }
-            Builtin::UpperCase => string(self.string_arg(&args[0], ctx, f, 0)?.to_uppercase()),
+            Builtin::UpperCase => {
+                string(self.string_arg(&args[0], ctx, f, 0)?.text().to_uppercase())
+            }
             _ => match self.atomic_opt(&args[0], ctx, What::Argument(0, f))? {
                 None => empty(),
                 Some(v) if function == Builtin::Round => atomic(ops::round(&v)?),
@@ -310,27 +365,23 @@ impl<'a> Run<'a> {
 
     /// `contains`, `starts-with`, `ends-with`, `substring-before`, `substring-after`.
     #[inline]
-    fn substring_function<'s>(
-        &self,
-        function: Builtin,
-        args: &[Expr],
-        ctx: &Ctx,
-    ) -> Result<Iter<'s>> {
+    fn substring_function(&self, function: Builtin, args: &[Expr], ctx: &Ctx) -> Result<Value> {
         let f = function.name();
         let text = self.string_arg(&args[0], ctx, f, 0)?;
         let part = self.string_arg(&args[1], ctx, f, 1)?;
+        let (text, part) = (text.text(), part.text());
         Ok(match function {
-            Builtin::Contains => boolean(text.contains(part.as_str())),
-            Builtin::StartsWith => boolean(text.starts_with(part.as_str())),
-            Builtin::EndsWith => boolean(text.ends_with(part.as_str())),
+            Builtin::Contains => boolean(text.contains(&*part)),
+            Builtin::StartsWith => boolean(text.starts_with(&*part)),
+            Builtin::EndsWith => boolean(text.ends_with(&*part)),
             Builtin::SubstringBefore => string(
-                text.find(part.as_str())
+                text.find(&*part)
                     .filter(|_| !part.is_empty())
                     .map(|i| text[..i].to_owned())
                     .unwrap_or_default(),
             ),
             _ => string(
-                text.find(part.as_str())
+                text.find(&*part)
                     .map(|i| text[i + part.len()..].to_owned())
                     .unwrap_or_default(),
             ),
@@ -340,7 +391,7 @@ impl<'a> Run<'a> {
     /// `substring`, `concat`, `translate`, `string-to-codepoints`,
     /// `codepoints-to-string`.
     #[inline]
-    fn string_function<'s>(&self, function: Builtin, args: &[Expr], ctx: &Ctx) -> Result<Iter<'s>> {
+    fn string_function(&self, function: Builtin, args: &[Expr], ctx: &Ctx) -> Result<Value> {
         let f = function.name();
         Ok(match function {
             Builtin::Substring => {
@@ -350,25 +401,31 @@ impl<'a> Run<'a> {
                     Some(arg) => Some(self.double_arg(arg, ctx, f, 2)?),
                     None => None,
                 };
-                string(substring(&text, start, length))
+                string(substring(&text.text(), start, length))
             }
             Builtin::Concat => {
+                // Each argument as its string value, written in place: a literal from
+                // the expression, a node from its text.
                 let mut out = String::new();
                 for (i, arg) in args.iter().enumerate() {
-                    if let Some(value) = self.atomic_opt(arg, ctx, What::Argument(i, f))? {
-                        out.push_str(&value.to_string());
+                    if let Expr::Literal(value) = arg {
+                        self.dc.check_stack()?;
+                        out.push_str(&atomic_string_value(value));
+                    } else if let Some(item) = self.item_opt(arg, ctx, What::Argument(i, f))? {
+                        out.push_str(&item.string_value());
                     }
                 }
                 string(out)
             }
             Builtin::Translate => string(translate(
-                &self.string_arg(&args[0], ctx, f, 0)?,
-                &self.string_arg(&args[1], ctx, f, 1)?,
-                &self.string_arg(&args[2], ctx, f, 2)?,
+                &self.string_arg(&args[0], ctx, f, 0)?.text(),
+                &self.string_arg(&args[1], ctx, f, 1)?.text(),
+                &self.string_arg(&args[2], ctx, f, 2)?.text(),
             )),
             Builtin::StringToCodepoints => {
                 let text = self.string_arg(&args[0], ctx, f, 0)?;
-                from_vec(
+                let text = text.text();
+                Value::Many(
                     text.chars()
                         .map(|c| {
                             Item::Atomic(AtomicValue::Integer(Integer::from(i64::from(u32::from(
@@ -385,13 +442,13 @@ impl<'a> Run<'a> {
     /// `last`, `position`, `current-dateTime`, `current`, `document`,
     /// `system-property`: functions of the context.
     #[inline]
-    fn context_function<'s>(
+    fn context_function(
         &self,
         function: Builtin,
         args: &[Expr],
         data: &CallData,
         ctx: &Ctx,
-    ) -> Result<Iter<'s>> {
+    ) -> Result<Value> {
         Ok(match function {
             Builtin::Last => atomic(integer(context_size(ctx)?)),
             Builtin::Position => {
@@ -399,13 +456,13 @@ impl<'a> Run<'a> {
                 atomic(integer(ctx.position))
             }
             Builtin::CurrentDateTime => atomic(AtomicValue::DateTime(self.dc.current_date_time)),
-            Builtin::Current => once(self.current.clone().ok_or_else(|| {
+            Builtin::Current => Value::One(Some(self.current.clone().ok_or_else(|| {
                 Error::new(
                     ErrorCode::Xtde1360,
                     "The current() function is not available here: there is no current item",
                 )
-            })?),
-            Builtin::Document => from_vec(self.document(args, data, ctx)?),
+            })?)),
+            Builtin::Document => Value::Many(self.document(args, data, ctx)?),
             _ => match data {
                 CallData::Property(name) => string(self.dc.host.system_property(name)),
                 _ => return err(ErrorCode::Internal, "system-property without its name"),
@@ -415,13 +472,13 @@ impl<'a> Run<'a> {
 
     /// The constructors `xs:decimal`, `xs:date`, `xs:integer`, `xs:string`.
     #[inline]
-    fn constructor<'s>(
+    fn constructor(
         &self,
         function: Builtin,
         arg: &Expr,
         data: &CallData,
         ctx: &Ctx,
-    ) -> Result<Iter<'s>> {
+    ) -> Result<Value> {
         let target = match function {
             Builtin::XsDecimal => AtomicType::Decimal,
             Builtin::XsDate => AtomicType::Date,
@@ -444,19 +501,48 @@ impl<'a> Run<'a> {
 
     /// The string argument of a function with an optional one (`fn:string-length`,
     /// `fn:normalize-space`), or the string value of the context item.
-    fn string_or_focus(&self, args: &[Expr], ctx: &Ctx, f: &str) -> Result<String> {
+    fn string_or_focus<'e>(&self, args: &'e [Expr], ctx: &Ctx, f: &str) -> Result<StringArg<'e>> {
         match args.first() {
             Some(arg) => self.string_arg(arg, ctx, f, 0),
-            None => Ok(focus_item(ctx, f)?.string_value().into_owned()),
+            None => Ok(match focus_item(ctx, f)? {
+                Item::Node(node) => StringArg::Text(node),
+                item @ Item::Atomic(_) => StringArg::Owned(item.string_value().into_owned()),
+            }),
         }
     }
 
-    /// An `xs:string?` argument; the empty sequence gives the empty string.
-    fn string_arg(&self, arg: &Expr, ctx: &Ctx, f: &str, n: usize) -> Result<String> {
-        match self.atomic_opt(arg, ctx, What::Argument(n, f))? {
-            None => Ok(String::new()),
-            Some(value) => string_value(value, f, n),
+    /// An `xs:string?` argument; the empty sequence gives the empty string. A string
+    /// literal, a node and the name of a node (`fn:name()`, as `ends-with(name(), 'ID')`
+    /// reads it) are read in place: their text is not copied.
+    fn string_arg<'e>(&self, arg: &'e Expr, ctx: &Ctx, f: &str, n: usize) -> Result<StringArg<'e>> {
+        match arg {
+            Expr::Literal(
+                AtomicValue::String(text)
+                | AtomicValue::UntypedAtomic(text)
+                | AtomicValue::AnyUri(text),
+            ) => {
+                self.dc.check_stack()?;
+                return Ok(StringArg::Borrowed(text));
+            }
+            Expr::Call {
+                function: Builtin::Name,
+                args,
+                ..
+            } => {
+                self.dc.check_stack()?;
+                let node = self.node_arg(args, ctx, Builtin::Name.name())?;
+                return Ok(match node.filter(has_name) {
+                    Some(node) => StringArg::Name(node),
+                    None => StringArg::Borrowed(""),
+                });
+            }
+            _ => {}
         }
+        Ok(match self.item_opt(arg, ctx, What::Argument(n, f))? {
+            None => StringArg::Borrowed(""),
+            Some(Item::Node(node)) => StringArg::Text(node),
+            Some(Item::Atomic(value)) => StringArg::Owned(string_value(value, f, n)?),
+        })
     }
 
     /// An `xs:double` argument (exactly one value).
@@ -503,28 +589,21 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn node_function<'s>(
-        &'s self,
-        function: Builtin,
-        args: &'s [Expr],
-        ctx: &Ctx,
-    ) -> Result<Iter<'s>>
-    where
-        'a: 's,
-    {
+    fn node_function(&self, function: Builtin, args: &[Expr], ctx: &Ctx) -> Result<Value> {
         let node = self.node_arg(args, ctx, function.name())?;
-        let named = node
-            .as_ref()
-            .filter(|n| {
-                matches!(
-                    n.kind(),
-                    NodeKind::Element | NodeKind::Attribute | NodeKind::ProcessingInstruction
-                )
-            })
-            .and_then(Node::name);
+        let named = node.as_ref().filter(|n| has_name(n));
         Ok(match function {
-            Builtin::Name => string(named.map(ToString::to_string).unwrap_or_default()),
-            Builtin::LocalName => string(named.map(|n| n.local.clone()).unwrap_or_default()),
+            Builtin::Name => string(
+                named
+                    .map(|n| n.lexical_name().to_owned())
+                    .unwrap_or_default(),
+            ),
+            Builtin::LocalName => string(
+                named
+                    .and_then(Node::name)
+                    .map(|n| n.local.clone())
+                    .unwrap_or_default(),
+            ),
             Builtin::NamespaceUri => atomic(AtomicValue::AnyUri(
                 node.as_ref()
                     .filter(|n| matches!(n.kind(), NodeKind::Element | NodeKind::Attribute))
@@ -540,7 +619,7 @@ impl<'a> Run<'a> {
                 None => empty(),
             },
             Builtin::Root => match node {
-                Some(n) => once(Item::Node(n.root())),
+                Some(n) => Value::One(Some(Item::Node(n.root()))),
                 None => empty(),
             },
             Builtin::GenerateId => string(node.map(|n| n.generate_id()).unwrap_or_default()),
@@ -560,16 +639,13 @@ impl<'a> Run<'a> {
         })
     }
 
-    fn regex_function<'s>(
-        &'s self,
+    fn regex_function(
+        &self,
         function: Builtin,
-        args: &'s [Expr],
-        data: &'s CallData,
+        args: &[Expr],
+        data: &CallData,
         ctx: &Ctx,
-    ) -> Result<Iter<'s>>
-    where
-        'a: 's,
-    {
+    ) -> Result<Value> {
         let f = function.name();
         let input = self.atomic_opt(&args[0], ctx, What::Argument(0, f))?;
         let input = match input {
@@ -584,8 +660,10 @@ impl<'a> Run<'a> {
         };
         let flags = match args.get(flags_at) {
             Some(arg) => self.string_arg(arg, ctx, f, flags_at)?,
-            None => String::new(),
+            None => StringArg::Borrowed(""),
         };
+        let (pattern, flags) = (pattern.text(), flags.text());
+        let replacement = replacement.as_ref().map(StringArg::text);
         let compiled: Arc<XPathRegex>;
         let regex: &XPathRegex = if let CallData::Regex(precompiled) = data {
             precompiled.as_ref().as_ref().map_err(Clone::clone)?
@@ -605,7 +683,7 @@ impl<'a> Run<'a> {
                     .into_iter()
                     .map(|t| Item::Atomic(AtomicValue::String(t.to_owned())))
                     .collect();
-                from_vec(tokens)
+                Value::Many(tokens)
             }
         })
     }
@@ -743,7 +821,7 @@ impl<'a> Run<'a> {
     }
 }
 
-fn boolean<'s>(value: bool) -> Iter<'s> {
+fn boolean(value: bool) -> Value {
     atomic(AtomicValue::Boolean(value))
 }
 

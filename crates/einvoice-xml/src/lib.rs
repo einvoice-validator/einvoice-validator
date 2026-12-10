@@ -108,12 +108,19 @@
 //! number of distinct namespace declarations; the defaults are `roxmltree`'s. Time is
 //! linear in the length of the text: duplicate attributes and prefixes are found
 //! through hash sets when an element has many.
+//!
+//! # Hash tables
+//!
+//! The keys of the tables built from a document (names, namespace names, IDs) are
+//! chosen by whoever wrote it. [`KeyedState`] hashes them with random keys, as the
+//! standard library's `RandomState` does, but faster than `SipHash`: see [`KeyedState`].
 
 mod chars;
 mod decode;
 mod encoding;
 mod error;
 mod event;
+mod hash;
 mod namespaces;
 mod reader;
 
@@ -122,6 +129,7 @@ pub use error::{Error, TextPos};
 pub use event::{
     Attribute, Comment, EndElement, Event, Name, ProcessingInstruction, StartElement, Text,
 };
+pub use hash::{KeyedHasher, KeyedMap, KeyedSet, KeyedState};
 pub use reader::{Limits, Reader, XML_NAMESPACE, XMLNS_NAMESPACE};
 
 /// Checks that `text` is a well-formed document that the [`Reader`] accepts, with the

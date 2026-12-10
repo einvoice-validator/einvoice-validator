@@ -32,8 +32,10 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+use std::hash::BuildHasher as _;
+
+use einvoice_xml::{KeyedMap, KeyedState};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -231,7 +233,10 @@ pub struct Document {
     /// What kind of tree Saxon would hold: its `id()` and `generate-id()`.
     view: TreeView,
     /// The elements by ID (`xml:id`), built by the first call of [`Node::by_id`].
-    ids: OnceCell<HashMap<String, u32>>,
+    ids: OnceCell<KeyedMap<String, u32>>,
+    /// The lexical forms (`prefix:local`) of the prefixed names, by name number, each
+    /// built by the first call of [`Node::lexical_name`] that reads it.
+    lexical_names: OnceCell<Box<[OnceCell<Box<str>>]>>,
 }
 
 /// The kind of tree Saxon-HE 12.10 holds for a document, which decides what `id()` finds
@@ -259,6 +264,8 @@ const INDEXED_SEARCH: u32 = 64;
 struct ElementIndex {
     names: Vec<IndexedName>,
     elements: Vec<u32>,
+    /// The keys of [`name_hash`].
+    keys: KeyedState,
 }
 
 /// A name of [`ElementIndex`].
@@ -271,12 +278,9 @@ struct IndexedName {
     len: u32,
 }
 
-/// The hash of an expanded name, for [`ElementIndex`].
-fn name_hash(namespace: Option<&str>, local: &str) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::hash::DefaultHasher::new();
-    (namespace, local).hash(&mut hasher);
-    hasher.finish()
+/// The hash of an expanded name, for [`ElementIndex`], under its keys.
+fn name_hash(keys: &KeyedState, namespace: Option<&str>, local: &str) -> u64 {
+    keys.hash_one((namespace, local))
 }
 
 impl fmt::Debug for Document {
@@ -366,6 +370,31 @@ impl Document {
         Self::parse_with_uris(text.into(), Some(uri), Some(uri), max_depth)
     }
 
+    /// [`Document::parse_with_max_depth`] on a text whose events [`TreeSizes::event`]
+    /// counted while it was read for another purpose (`sizes` made by
+    /// [`TreeSizes::new`] with this text, `keep_source` exactly when the text is given
+    /// here as a `String`, and the maximum depth): the text is then read once more, to
+    /// fill the tree, instead of twice. When `sizes` counted another text (another
+    /// address or length, or another `keep_source`), the text is counted again.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Document::parse`].
+    pub fn parse_sized<'t>(
+        text: impl Into<Cow<'t, str>>,
+        sizes: &TreeSizes,
+        base_uri: Option<&str>,
+    ) -> Result<Rc<Self>, DocumentError> {
+        let text = text.into();
+        let keep_source = matches!(text, Cow::Owned(_));
+        let builder = if sizes.counted(&text, keep_source) {
+            fill(&text, sizes)?
+        } else {
+            build_parsed(&text, keep_source, sizes.max_depth)?
+        };
+        Self::finish_parsed(text, builder, None, base_uri)
+    }
+
     fn parse_with_uris(
         text: Cow<'_, str>,
         document_uri: Option<&str>,
@@ -374,6 +403,16 @@ impl Document {
     ) -> Result<Rc<Self>, DocumentError> {
         let keep_source = matches!(text, Cow::Owned(_));
         let builder = build_parsed(&text, keep_source, max_depth)?;
+        Self::finish_parsed(text, builder, document_uri, base_uri)
+    }
+
+    /// The document of a tree built from `text`, which it keeps when it is owned.
+    fn finish_parsed(
+        text: Cow<'_, str>,
+        builder: TreeBuilder,
+        document_uri: Option<&str>,
+        base_uri: Option<&str>,
+    ) -> Result<Rc<Self>, DocumentError> {
         let source = match text {
             Cow::Owned(source) => source,
             Cow::Borrowed(_) => String::new(),
@@ -403,6 +442,7 @@ impl Document {
             searches: Cell::new(0),
             view: self.view,
             ids: OnceCell::new(),
+            lexical_names: OnceCell::new(),
         }
     }
 
@@ -426,6 +466,13 @@ impl Document {
     #[must_use]
     pub fn base_uri(&self) -> Option<&str> {
         self.base_uri.as_deref()
+    }
+
+    /// The text the document was parsed from, when it keeps it: when the text was given
+    /// to [`Document::parse`] or another parsing function as a `String`.
+    #[must_use]
+    pub fn source_text(&self) -> Option<&str> {
+        (!self.source.is_empty()).then_some(self.source.as_str())
     }
 
     /// Whether some element has an `xml:base` attribute (whose effect on base URIs is not
@@ -459,6 +506,29 @@ impl Document {
     pub(crate) fn name(&self, index: u32) -> Option<&QName> {
         let name = self.record(index).name;
         (name != NONE).then(|| &self.names[name as usize])
+    }
+
+    /// [`Node::lexical_name`].
+    fn lexical_name(&self, index: u32) -> &str {
+        let id = self.record(index).name;
+        if id == NONE {
+            return "";
+        }
+        let name = &self.names[id as usize];
+        let Some(prefix) = &name.prefix else {
+            return &name.local;
+        };
+        let names = self
+            .lexical_names
+            .get_or_init(|| self.names.iter().map(|_| OnceCell::new()).collect());
+        names[id as usize].get_or_init(|| {
+            // Sized exactly: no spare capacity to trim.
+            let mut lexical = String::with_capacity(prefix.len() + 1 + name.local.len());
+            lexical.push_str(prefix);
+            lexical.push(':');
+            lexical.push_str(&name.local);
+            lexical.into_boxed_str()
+        })
     }
 
     pub(crate) fn parent_index(&self, index: u32) -> Option<u32> {
@@ -529,7 +599,7 @@ impl Document {
             }
             self.elements.get_or_init(|| self.index_elements())
         };
-        let hash = name_hash(namespace, local);
+        let hash = name_hash(&index.keys, namespace, local);
         let first = index.names.partition_point(|n| n.hash < hash);
         let all = index.names[first..]
             .iter()
@@ -553,8 +623,8 @@ impl Document {
     fn index_elements(&self) -> ElementIndex {
         // The list of each name: names that differ only by prefix share one, numbered
         // by its first name.
-        let mut first_of_key: HashMap<(Option<&str>, &str), u32> =
-            HashMap::with_capacity(self.names.len());
+        let mut first_of_key: KeyedMap<(Option<&str>, &str), u32> =
+            KeyedMap::with_capacity_and_hasher(self.names.len(), KeyedState::new());
         let list_of_name: Vec<u32> = (0_u32..)
             .zip(&self.names)
             .map(|(id, name)| {
@@ -575,6 +645,7 @@ impl Document {
                 *count += 1;
             }
         }
+        let keys = KeyedState::new();
         let mut names = Vec::new();
         let mut next = vec![0_u32; self.names.len()];
         let mut total = 0_u32;
@@ -582,7 +653,7 @@ impl Document {
             if count > 0 {
                 let name = &self.names[list as usize];
                 names.push(IndexedName {
-                    hash: name_hash(name.namespace.as_deref(), &name.local),
+                    hash: name_hash(&keys, name.namespace.as_deref(), &name.local),
                     name: list,
                     start: total,
                     len: count,
@@ -603,7 +674,11 @@ impl Document {
         }
         names.sort_by_key(|n| n.hash);
         names.shrink_to_fit();
-        ElementIndex { names, elements }
+        ElementIndex {
+            names,
+            elements,
+            keys,
+        }
     }
 
     /// The first index after the attributes of the node at `index` and the first after
@@ -836,6 +911,14 @@ impl Node {
         self.doc.name(self.index)
     }
 
+    /// The name as written (`prefix:local`, or the local name without a prefix, as
+    /// [`QName`] displays it), empty for a node without name. The lexical form of a
+    /// prefixed name is built once per document, by the first call that reads it.
+    #[must_use]
+    pub(crate) fn lexical_name(&self) -> &str {
+        self.doc.lexical_name(self.index)
+    }
+
     /// The number of the node's name in its document, `None` for a node without name:
     /// two nodes of a document have the same number when their names have the same
     /// prefix, local name and namespace. Numbers are below [`Document::name_count`].
@@ -917,7 +1000,7 @@ impl Node {
             return None;
         }
         let ids = doc.ids.get_or_init(|| {
-            let mut ids = HashMap::new();
+            let mut ids = KeyedMap::default();
             for (index, record) in (0_u32..).zip(&doc.records) {
                 if record.kind != NodeKind::Attribute {
                     continue;
@@ -1169,7 +1252,7 @@ impl DocumentCache {
 pub struct TreeBuilder {
     records: Vec<Record>,
     names: Vec<QName>,
-    name_ids: HashMap<QName, u32>,
+    name_ids: KeyedMap<QName, u32>,
     /// The namespace nodes given to elements, by element index.
     namespaces: Vec<(u32, Arc<[NamespaceBinding]>)>,
     /// Whether the tree has no document node: its one top-level node is its root.
@@ -1215,7 +1298,7 @@ impl TreeBuilder {
         Self {
             records: vec![Record::new(NodeKind::Document, NONE, NONE, NONE, 0, (0, 0))],
             names: Vec::new(),
-            name_ids: HashMap::new(),
+            name_ids: KeyedMap::default(),
             namespaces: Vec::new(),
             parentless: false,
             source_len: 0,
@@ -1601,6 +1684,7 @@ impl TreeBuilder {
             searches: Cell::new(0),
             view: self.view,
             ids: OnceCell::new(),
+            lexical_names: OnceCell::new(),
         }))
     }
 }
@@ -1636,7 +1720,7 @@ fn xml_error(e: &einvoice_xml::Error) -> DocumentError {
 /// names the reader gives only live until its next event.
 struct Namespaces<'a> {
     input: &'a str,
-    ids: HashMap<Box<str>, u32>,
+    ids: KeyedMap<Box<str>, u32>,
     /// The last namespace name looked up, when it is a slice of the input (whose
     /// content its address and length then identify): its offset, length and number.
     last: Option<(usize, usize, u32)>,
@@ -1646,7 +1730,7 @@ impl<'a> Namespaces<'a> {
     fn new(input: &'a str) -> Self {
         Self {
             input,
-            ids: HashMap::new(),
+            ids: KeyedMap::default(),
             last: None,
         }
     }
@@ -1684,14 +1768,14 @@ type NameKey<'a> = (&'a str, &'a str, u32);
 /// The names of a parsed document in the builder's table, by [`NameKey`].
 struct Names<'a> {
     namespaces: Namespaces<'a>,
-    ids: HashMap<NameKey<'a>, u32>,
+    ids: KeyedMap<NameKey<'a>, u32>,
 }
 
 impl<'a> Names<'a> {
     fn new(input: &'a str) -> Self {
         Self {
             namespaces: Namespaces::new(input),
-            ids: HashMap::new(),
+            ids: KeyedMap::default(),
         }
     }
 
@@ -1792,54 +1876,127 @@ fn read<'a>(input: &'a str, max_depth: u32, pass: &mut impl Pass<'a>) -> Result<
     }
 }
 
-/// The first pass: the number of nodes of the tree (the document node included) and
-/// the bytes of text to copy into it: all of them, or with `keep_source` those that
-/// are not slices of the text.
-struct Sizes<'a> {
-    input: &'a str,
+/// What the tree of a document needs: its nodes (the document node included) and the
+/// bytes of text to copy into it (all of them, or with `keep_source` those that are not
+/// slices of the text), counted from the events of a reader over the text, so that the
+/// arena of the tree is allocated once at its exact size.
+///
+/// [`Document::parse`] reads a text twice: once to count, once to fill the tree. A
+/// caller that reads the text for another purpose first (a well-formedness or schema
+/// check) can give each event of that reading to [`TreeSizes::event`] as well, and then
+/// the counts to [`Document::parse_sized`], which reads the text only once more.
+#[derive(Debug, Clone)]
+pub struct TreeSizes {
+    /// The address and length of the text counted: it, or a text at the same address
+    /// with the same length, is the one [`Document::parse_sized`] fills from these
+    /// counts, and a text is a slice of it when its address is in that range (no
+    /// borrow is kept, so that the text can be given to the document afterwards).
+    text_at: usize,
+    text_len: usize,
     keep_source: bool,
+    max_depth: u32,
+    depth: u32,
+    /// The offset of the first element nested deeper than `max_depth`: nothing is
+    /// counted from it on.
+    too_deep: Option<usize>,
+    /// The text node being read (adjacent text events make one): whether it is a single
+    /// slice of the text so far, and its length.
+    text: Option<(bool, usize)>,
     nodes: usize,
     text_bytes: usize,
 }
 
-impl Sizes<'_> {
-    fn add(&mut self, text: &str) {
-        self.nodes += 1;
-        if !(self.keep_source && offset_in(self.input, text).is_some()) {
-            self.text_bytes += text.len();
+impl TreeSizes {
+    /// Counts nothing yet, for a document parsed from `text` (`keep_source` when the
+    /// text is given to it as an owned `String`, see [`Document::parse`]) with elements
+    /// at most `max_depth` deep.
+    #[must_use]
+    pub fn new(text: &str, keep_source: bool, max_depth: u32) -> Self {
+        Self {
+            text_at: text.as_ptr().addr(),
+            text_len: text.len(),
+            keep_source,
+            max_depth,
+            depth: 0,
+            too_deep: None,
+            text: None,
+            nodes: 1,
+            text_bytes: 0,
         }
     }
-}
 
-impl<'a> Pass<'a> for Sizes<'a> {
-    fn start(&mut self, start: einvoice_xml::StartElement<'_, 'a>) -> Result<(), DocumentError> {
-        self.nodes += 1;
-        for attribute in start.attributes() {
-            self.add(attribute.value);
+    /// Counts the next event of an [`einvoice_xml::Reader`] over the text, in order.
+    /// Adjacent text events make one text node, counted once complete and only when not
+    /// empty; text outside the document element is not counted.
+    pub fn event(&mut self, event: &einvoice_xml::Event<'_, '_>) {
+        if let einvoice_xml::Event::Text(t) = event {
+            if self.depth > 0 && self.too_deep.is_none() {
+                let len = t.value.len();
+                self.text = Some(match self.text {
+                    None => (self.is_slice(&t.value), len),
+                    // Joined, the text is no longer a slice.
+                    Some((_, joined)) => (false, joined.saturating_add(len)),
+                });
+            }
+            return;
         }
-        Ok(())
+        if let Some((slice, len)) = self.text.take()
+            && len > 0
+        {
+            self.add(slice, len);
+        }
+        match event {
+            einvoice_xml::Event::Start(start) => {
+                self.depth = self.depth.saturating_add(1);
+                if self.depth > self.max_depth && self.too_deep.is_none() {
+                    self.too_deep = Some(start.range().start);
+                }
+                if self.too_deep.is_none() {
+                    self.nodes = self.nodes.saturating_add(1);
+                    for attribute in start.attributes() {
+                        self.add_text(attribute.value);
+                    }
+                }
+            }
+            einvoice_xml::Event::End(_) => self.depth = self.depth.saturating_sub(1),
+            einvoice_xml::Event::Comment(comment) if self.too_deep.is_none() => {
+                self.add_text(&comment.value);
+            }
+            einvoice_xml::Event::ProcessingInstruction(pi) if self.too_deep.is_none() => {
+                self.add_text(pi.value.as_deref().unwrap_or(""));
+            }
+            _ => {}
+        }
     }
 
-    fn end(&mut self) -> Result<(), DocumentError> {
-        Ok(())
+    /// Whether `part` is a slice of the text counted.
+    fn is_slice(&self, part: &str) -> bool {
+        part.as_ptr()
+            .addr()
+            .checked_sub(self.text_at)
+            .and_then(|start| start.checked_add(part.len()))
+            .is_some_and(|end| end <= self.text_len)
     }
 
-    fn text(&mut self, text: &str) -> Result<(), DocumentError> {
-        self.add(text);
-        Ok(())
+    fn add_text(&mut self, text: &str) {
+        self.add(self.is_slice(text), text.len());
     }
 
-    fn comment(&mut self, value: &str) -> Result<(), DocumentError> {
-        self.add(value);
-        Ok(())
+    /// Counts a node with a text of `len` bytes, copied unless the source is kept and
+    /// the text is a slice of it.
+    fn add(&mut self, slice: bool, len: usize) {
+        self.nodes = self.nodes.saturating_add(1);
+        if !(self.keep_source && slice) {
+            self.text_bytes = self.text_bytes.saturating_add(len);
+        }
     }
 
-    fn processing_instruction(
-        &mut self,
-        pi: &einvoice_xml::ProcessingInstruction<'a>,
-    ) -> Result<(), DocumentError> {
-        self.add(pi.value.as_deref().unwrap_or(""));
-        Ok(())
+    /// Whether these are the counts of `text`, given as `keep_source` says: the same
+    /// address and length (see [`Document::parse_sized`]).
+    fn counted(&self, text: &str, keep_source: bool) -> bool {
+        self.text_at == text.as_ptr().addr()
+            && self.text_len == text.len()
+            && self.keep_source == keep_source
     }
 }
 
@@ -1929,34 +2086,46 @@ impl<'a> Pass<'a> for Fill<'a> {
 
 /// Builds the tree of a document, in two passes of the streaming reader over its text:
 /// the first checks it (well-formedness, then depth) and counts the nodes and the bytes
-/// of text to copy, so that the arena is allocated once at its exact size; the second
-/// fills it. With `keep_source`, every text that is a slice of `input` is stored as a
-/// range of it instead of being copied (the document then keeps `input`). An element
-/// nested deeper than `max_depth` is refused by the first pass, before the arena is
-/// allocated.
+/// of text to copy ([`TreeSizes`]), so that the arena is allocated once at its exact
+/// size; the second fills it ([`fill`]). With `keep_source`, every text that is a slice
+/// of `input` is stored as a range of it instead of being copied (the document then
+/// keeps `input`). An element nested deeper than `max_depth` is refused by the first
+/// pass, before the arena is allocated.
 fn build_parsed(
     input: &str,
     keep_source: bool,
     max_depth: u32,
 ) -> Result<TreeBuilder, DocumentError> {
-    let mut sizes = Sizes {
-        input,
-        keep_source,
-        nodes: 1,
-        text_bytes: 0,
-    };
-    read(input, max_depth, &mut sizes)?;
+    let mut sizes = TreeSizes::new(input, keep_source, max_depth);
+    let mut reader = einvoice_xml::Reader::new(input);
+    while let Some(event) = reader.next_event().map_err(|e| xml_error(&e))? {
+        sizes.event(&event);
+    }
+    fill(input, &sizes)
+}
+
+/// The second pass of [`build_parsed`]: the tree of `input`, in an arena of the size
+/// `sizes` counted. Sizes counted wrong would only cost a reallocation of the arena.
+fn fill(input: &str, sizes: &TreeSizes) -> Result<TreeBuilder, DocumentError> {
+    if let Some(offset) = sizes.too_deep {
+        let at = einvoice_xml::TextPos::at(input, offset);
+        return Err(DocumentError::limit_exceeded(LimitExceeded::Depth {
+            max: sizes.max_depth,
+            line: at.row,
+            column: at.col,
+        }));
+    }
     let mut fill = Fill {
         input,
-        keep_source,
+        keep_source: sizes.keep_source,
         builder: TreeBuilder::with_capacity(
             sizes.nodes,
             sizes.text_bytes,
-            if keep_source { input.len() } else { 0 },
+            if sizes.keep_source { input.len() } else { 0 },
         ),
         names: Names::new(input),
     };
-    read(input, max_depth, &mut fill)?;
+    read(input, sizes.max_depth, &mut fill)?;
     Ok(fill.builder)
 }
 
@@ -2304,6 +2473,68 @@ mod tests {
         assert_eq!(f.name().unwrap().namespace.as_deref(), Some("urn:p"));
         // Names are interned: the two `e` elements share one entry.
         assert_eq!(owned.names.iter().filter(|n| n.local == "e").count(), 1);
+    }
+
+    /// The sizes counted from the events of another reading of the text are those of
+    /// the tree, exactly; from them, `parse_sized` builds the tree `parse` builds, borrowed
+    /// or owned, and also when they are the sizes of another text (counted again then).
+    #[test]
+    fn parse_sized_reads_the_text_once_more() {
+        fn sizes_of(text: &str, keep_source: bool, max_depth: u32) -> TreeSizes {
+            let mut sizes = TreeSizes::new(text, keep_source, max_depth);
+            let mut reader = einvoice_xml::Reader::new(text);
+            while let Some(event) = reader.next_event().unwrap() {
+                sizes.event(&event);
+            }
+            sizes
+        }
+        let texts = [
+            "<a/>",
+            "<?xml version='1.0'?><!--top--><?pi top data?>\
+             <p:r xmlns:p='urn:p' xmlns='urn:d' a='plain' b='x&amp;y' c='t\tu'>\
+             verbatim<e p:f='1'>a&#65;b</e>line\r\nend<![CDATA[<&>]]>more<!--c-->\
+             <?pi in?><?empty?><e/>tail<![CDATA[]]></p:r>\n<!--after-->",
+            "<a>  <b>&#x20;</b><![CDATA[]]><c/>  </a>",
+        ];
+        for text in texts {
+            let expected = dump(&Document::parse(text, None).unwrap());
+            for keep_source in [false, true] {
+                let sizes = sizes_of(text, keep_source, DEFAULT_MAX_DEPTH);
+                let tree = if keep_source {
+                    let owned = text.to_owned();
+                    let sizes = sizes_of(&owned, true, DEFAULT_MAX_DEPTH);
+                    let tree = Document::parse_sized(owned, &sizes, None).unwrap();
+                    assert_eq!(sizes.nodes, tree.records.len(), "{text}");
+                    assert_eq!(sizes.text_bytes, tree.text.len(), "{text}");
+                    tree
+                } else {
+                    let tree = Document::parse_sized(text, &sizes, None).unwrap();
+                    assert_eq!(sizes.nodes, tree.records.len(), "{text}");
+                    assert_eq!(sizes.text_bytes, tree.text.len(), "{text}");
+                    tree
+                };
+                assert_eq!(dump(&tree), expected, "{text}");
+                assert_eq!(tree.source_text().is_some(), keep_source);
+                // Counted on the borrowed text, the sizes are not those of an owned copy.
+                let copy = text.to_owned();
+                assert!(!sizes.counted(&copy, keep_source));
+                let recounted = Document::parse_sized(copy, &sizes, None).unwrap();
+                assert_eq!(dump(&recounted), expected, "{text}");
+            }
+        }
+        // Too deep: the error of `parse_with_max_depth`, before the tree is built.
+        let deep = "<a>\n <b><c/></b></a>";
+        let error = Document::parse_sized(deep, &sizes_of(deep, false, 2), None).unwrap_err();
+        assert_eq!(
+            Some(error),
+            Document::parse_with_max_depth(deep, None, 2).err()
+        );
+        assert_eq!(
+            Document::parse_sized("<a>", &sizes_of("<a/>", false, 2), None)
+                .unwrap_err()
+                .limit(),
+            None
+        );
     }
 
     #[test]

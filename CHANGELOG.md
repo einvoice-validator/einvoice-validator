@@ -55,6 +55,101 @@ against.
 
 - Dependencies: `regex` 1.13.2, `webpki-roots` 1.0.12, `nix` 0.31.4 (`xtask` only); the
   third-party notices of `einvoice-cli` and `einvoice-wasm` regenerated.
+- Fewer allocations while the stylesheets run (#55): `CII_example4.xml` of the CEN corpus
+  (11 KB, `cen-cii`) is validated with 3108 allocations instead of 8978, and 258 KiB
+  allocated instead of 489 KiB; the CEN UBL `ubl-tc434-example1.xml` with 15827 instead of
+  31148. What changed, in `einvoice-xpath-eval`:
+  - the string arguments of the built-in functions (`contains`, `starts-with`, `ends-with`,
+    `normalize-space`, `string-length`, `substring`, `translate`, `upper-case`, the regular
+    expression functions and the others) are read in place, from a string literal of the
+    expression, from the text of a node or from the name of a node, where they were copied;
+    so are the arguments of `concat`;
+  - `fn:name()` builds the lexical form `prefix:local` of a name once per document, where it
+    formatted it on every call: the match patterns of the CEN stylesheets such as
+    `//ram:*[ends-with(name(), 'Amount')]` read it for every element;
+  - a function call, a cast, an arithmetic operation or a comparison that gives at most one
+    item is read as it is by the effective boolean value and where one item is expected,
+    without the sequence of one item that held it;
+  - a literal operand of a comparison or an arithmetic operation is read from the expression,
+    not copied; an atomic value is no longer copied when it is atomized; `normalize-space`
+    writes its result in one allocation.
+
+  Whole job of `einvoice-validate` on the documents and mutations of the corpus, one thread,
+  the two release builds alternating, median of 5 runs: CEN CII 0.644 to 0.484 s, CEN UBL
+  1.47 to 1.30 s. The output of every run is unchanged, byte for byte.
+- Fewer allocations while the SVRL report is written and read (#55): `CII_example4.xml` is
+  validated with 1717 allocations instead of 3111, and 166 KiB allocated instead of 258 KiB;
+  `CII_example1.xml` with 2844 instead of 7038, `CII-BR-CO-10-RoundingIssue.xml` with 1528
+  instead of 3052, the CEN UBL `ubl-tc434-example1.xml` with 13521 instead of 15830. A
+  compiled Schematron writes the same few elements over and over, an `svrl:fired-rule` for
+  each rule that fires; what changed, in `einvoice-xslt-exec` and `einvoice-validator`:
+  - the serializer builds each start tag in the buffers of the previous one: the name of the
+    element and the names and values of its attributes are copied into them, where each was
+    a new string (three for a name) and the list of attributes a new vector;
+  - the qualified names of the open elements, which their end tags write, are kept one after
+    the other in one buffer, where each had a string of its own;
+  - an attribute of a literal result element whose value is text alone, such as the
+    `context` of an `svrl:fired-rule`, is read from the stylesheet, where it was copied
+    twice;
+  - the namespace declarations of a start tag that needs no namespace fixup are taken from
+    the namespace nodes of the element without first copying all of them, and sorted
+    without copying each prefix as UTF-16;
+  - the reader of the report in `einvoice-validator` keeps the context of the last fired
+    rule and the id of the last active pattern in buffers it reuses, where it copied them
+    for each element; it copies them only for a finding;
+  - text and attribute values are escaped by copying whole the runs of characters that need
+    no escaping, where they were written one character at a time.
+
+  Whole job of `einvoice-validate --format json` on the documents and mutations of the
+  corpus, one thread, the two release builds alternating, median of 7 runs after a warm-up:
+  CEN CII (832 documents) 0.461 to 0.417 s, CEN UBL (1687 documents) 1.248 to 1.191 s. The
+  JSON output and the SVRL reports (`--format svrl`) of both jobs are unchanged, byte for
+  byte.
+- The text of a document is read once less (#55). The check of the XML and of the schema
+  counts the nodes and the text of the tree as it reads the document, and the tree is then
+  built in one pass over the text, where it took a pass to count and one to build. The tree
+  is built once per validation and shared by the `match` expressions that select the
+  scenario and by every stylesheet, where the selection and each stylesheet parsed the text
+  again: a validation with the CEN rule sets reads the text twice instead of three times,
+  one with a KoSIT rule set that selects among scenarios and runs two stylesheets, twice
+  instead of seven times. Two things follow: the `match` expressions of the scenarios see
+  the URI of the document as the base URI of its nodes, as the stylesheets do, where they
+  saw none; and the document number in `generate-id()` is the same for the selection and
+  every stylesheet of a validation, as when the KoSIT validator runs them all on one tree.
+
+  `CII_example4.xml` is validated with 1705 allocations instead of 1714. Whole job of
+  `einvoice-validate` on the documents and mutations of the corpus and the official
+  examples, one thread, the two release builds alternating, median of 9 runs after a
+  warm-up: CEN CII (832 documents) 0.426 to 0.405 s, CEN UBL (1656 documents) 1.169 to
+  1.148 s. The JSON output of both jobs is unchanged, byte for byte. The KoSIT rule sets,
+  whose validations read the text the most times, were not measured.
+- The tables whose keys come from a document are hashed with random keys but without
+  SipHash (#55): the names, namespace names and IDs of the tree and its index of elements
+  in `einvoice-xpath-eval`, the namespace scopes of the reader of `einvoice-xml`, the
+  rule names and the strings of the compact result of `einvoice-xslt-exec`. Their hash,
+  `einvoice_xml::KeyedState`, multiplies pairs of 64-bit words of the key, one XORed with
+  the hash so far, which starts as a random key, the other with a second random key (both
+  taken from the standard library's `RandomState`), and folds each 128-bit product into 64
+  bits: without the keys, a document cannot choose names that fall into the same bucket,
+  as with SipHash-1-3 before (the strings of the compact result were hashed with fixed
+  keys). No new dependency.
+
+  Profile of the validation of `CII_example4.xml` (`cen-cii`) in a loop: hashing took 4.4 %
+  of the samples with SipHash and takes 1.2 %. Whole job, measured as above: CEN CII 0.436
+  to 0.426 s, CEN UBL 1.228 to 1.214 s; with the change above, from the version before
+  both, 0.477 to 0.446 s and 1.265 to 1.220 s. The JSON output and the SVRL reports
+  (`--format svrl`) of both jobs are unchanged, byte for byte.
+
+### Added
+
+- `einvoice_xml::KeyedState`, the `BuildHasher` of the tables whose keys come from a
+  document, with `KeyedHasher`, `KeyedMap` and `KeyedSet`.
+- `einvoice_xpath_eval::TreeSizes`, which counts the nodes and the text of the tree of a
+  document from the events of a reader; `Document::parse_sized`, which builds the tree in
+  one pass from those sizes (and counts them again when they are not those of the text);
+  `Document::source_text`, the text a tree keeps when it was given it owned.
+- `einvoice_xslt_exec::Executable::transform_compact_parsed`, the transformation of a tree
+  already built, which several stylesheets can share.
 
 ## [0.4.0] - 2026-11-10
 

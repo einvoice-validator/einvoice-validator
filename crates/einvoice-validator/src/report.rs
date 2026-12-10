@@ -451,10 +451,32 @@ pub(crate) struct SvrlReader<'a> {
     bad_comment: bool,
     findings: Vec<Finding>,
     fired_rules: usize,
-    pattern: Option<String>,
-    context: Option<String>,
+    pattern: Kept,
+    context: Kept,
     /// The finding being read.
     finding: Option<Reading>,
+}
+
+/// An attribute value the findings that follow take (the context of the last fired rule,
+/// the id of the last active pattern), or none: kept in a buffer that the value of the
+/// next element replaces in place, as a report has one `svrl:fired-rule` per rule that
+/// fires and a finding only now and then.
+#[derive(Debug, Default)]
+struct Kept {
+    value: String,
+    is_set: bool,
+}
+
+impl Kept {
+    fn set(&mut self, value: Option<&str>) {
+        self.value.clear();
+        self.value.push_str(value.unwrap_or_default());
+        self.is_set = value.is_some();
+    }
+
+    fn get(&self) -> Option<String> {
+        self.is_set.then(|| self.value.clone())
+    }
 }
 
 /// A finding being read.
@@ -501,13 +523,13 @@ fn is_svrl(name: &QName, local: &str) -> bool {
 }
 
 /// The value of the attribute in no namespace named `local`.
-fn attribute(attributes: &[(QName, String)], local: &str) -> Option<String> {
+fn attribute<'a>(attributes: &'a [(QName, String)], local: &str) -> Option<&'a str> {
     attributes
         .iter()
         .find(|(name, _)| {
             name.namespace.as_deref().is_none_or(str::is_empty) && name.local == local
         })
-        .map(|(_, value)| value.clone())
+        .map(|(_, value)| value.as_str())
 }
 
 impl ResultObserver for SvrlReader<'_> {
@@ -524,14 +546,15 @@ impl ResultObserver for SvrlReader<'_> {
             2 if self.roots == 1 && name.namespace.as_deref() == Some(SVRL_NS) => {
                 let kind = match name.local.as_str() {
                     "active-pattern" => {
-                        self.pattern =
-                            attribute(attributes, "id").or_else(|| attribute(attributes, "name"));
-                        self.context = None;
+                        self.pattern.set(
+                            attribute(attributes, "id").or_else(|| attribute(attributes, "name")),
+                        );
+                        self.context.set(None);
                         return;
                     }
                     "fired-rule" => {
                         self.fired_rules += 1;
-                        self.context = attribute(attributes, "context");
+                        self.context.set(attribute(attributes, "context"));
                         return;
                     }
                     "failed-assert" => FindingKind::FailedAssert,
@@ -540,17 +563,18 @@ impl ResultObserver for SvrlReader<'_> {
                 };
                 let flag = attribute(attributes, "flag");
                 let id = attribute(attributes, "id");
-                let severity = self.severities.of(kind, flag.as_deref(), id.as_deref());
                 let finding = Finding {
                     kind,
-                    id,
-                    severity,
-                    flag,
-                    role: attribute(attributes, "role"),
-                    location: attribute(attributes, "location").unwrap_or_default(),
-                    context: self.context.clone(),
-                    pattern: self.pattern.clone(),
-                    test: attribute(attributes, "test").unwrap_or_default(),
+                    id: id.map(str::to_owned),
+                    severity: self.severities.of(kind, flag, id),
+                    flag: flag.map(str::to_owned),
+                    role: attribute(attributes, "role").map(str::to_owned),
+                    location: attribute(attributes, "location")
+                        .unwrap_or_default()
+                        .to_owned(),
+                    context: self.context.get(),
+                    pattern: self.pattern.get(),
+                    test: attribute(attributes, "test").unwrap_or_default().to_owned(),
                     text: String::new(),
                 };
                 self.finding = Some(Reading {
