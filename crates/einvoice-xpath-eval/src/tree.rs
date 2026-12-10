@@ -32,8 +32,10 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+use std::hash::BuildHasher as _;
+
+use einvoice_xml::{KeyedMap, KeyedState};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -231,7 +233,7 @@ pub struct Document {
     /// What kind of tree Saxon would hold: its `id()` and `generate-id()`.
     view: TreeView,
     /// The elements by ID (`xml:id`), built by the first call of [`Node::by_id`].
-    ids: OnceCell<HashMap<String, u32>>,
+    ids: OnceCell<KeyedMap<String, u32>>,
     /// The lexical forms (`prefix:local`) of the prefixed names, by name number, each
     /// built by the first call of [`Node::lexical_name`] that reads it.
     lexical_names: OnceCell<Box<[OnceCell<Box<str>>]>>,
@@ -262,6 +264,8 @@ const INDEXED_SEARCH: u32 = 64;
 struct ElementIndex {
     names: Vec<IndexedName>,
     elements: Vec<u32>,
+    /// The keys of [`name_hash`].
+    keys: KeyedState,
 }
 
 /// A name of [`ElementIndex`].
@@ -274,12 +278,9 @@ struct IndexedName {
     len: u32,
 }
 
-/// The hash of an expanded name, for [`ElementIndex`].
-fn name_hash(namespace: Option<&str>, local: &str) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::hash::DefaultHasher::new();
-    (namespace, local).hash(&mut hasher);
-    hasher.finish()
+/// The hash of an expanded name, for [`ElementIndex`], under its keys.
+fn name_hash(keys: &KeyedState, namespace: Option<&str>, local: &str) -> u64 {
+    keys.hash_one((namespace, local))
 }
 
 impl fmt::Debug for Document {
@@ -598,7 +599,7 @@ impl Document {
             }
             self.elements.get_or_init(|| self.index_elements())
         };
-        let hash = name_hash(namespace, local);
+        let hash = name_hash(&index.keys, namespace, local);
         let first = index.names.partition_point(|n| n.hash < hash);
         let all = index.names[first..]
             .iter()
@@ -622,8 +623,8 @@ impl Document {
     fn index_elements(&self) -> ElementIndex {
         // The list of each name: names that differ only by prefix share one, numbered
         // by its first name.
-        let mut first_of_key: HashMap<(Option<&str>, &str), u32> =
-            HashMap::with_capacity(self.names.len());
+        let mut first_of_key: KeyedMap<(Option<&str>, &str), u32> =
+            KeyedMap::with_capacity_and_hasher(self.names.len(), KeyedState::new());
         let list_of_name: Vec<u32> = (0_u32..)
             .zip(&self.names)
             .map(|(id, name)| {
@@ -644,6 +645,7 @@ impl Document {
                 *count += 1;
             }
         }
+        let keys = KeyedState::new();
         let mut names = Vec::new();
         let mut next = vec![0_u32; self.names.len()];
         let mut total = 0_u32;
@@ -651,7 +653,7 @@ impl Document {
             if count > 0 {
                 let name = &self.names[list as usize];
                 names.push(IndexedName {
-                    hash: name_hash(name.namespace.as_deref(), &name.local),
+                    hash: name_hash(&keys, name.namespace.as_deref(), &name.local),
                     name: list,
                     start: total,
                     len: count,
@@ -672,7 +674,11 @@ impl Document {
         }
         names.sort_by_key(|n| n.hash);
         names.shrink_to_fit();
-        ElementIndex { names, elements }
+        ElementIndex {
+            names,
+            elements,
+            keys,
+        }
     }
 
     /// The first index after the attributes of the node at `index` and the first after
@@ -994,7 +1000,7 @@ impl Node {
             return None;
         }
         let ids = doc.ids.get_or_init(|| {
-            let mut ids = HashMap::new();
+            let mut ids = KeyedMap::default();
             for (index, record) in (0_u32..).zip(&doc.records) {
                 if record.kind != NodeKind::Attribute {
                     continue;
@@ -1246,7 +1252,7 @@ impl DocumentCache {
 pub struct TreeBuilder {
     records: Vec<Record>,
     names: Vec<QName>,
-    name_ids: HashMap<QName, u32>,
+    name_ids: KeyedMap<QName, u32>,
     /// The namespace nodes given to elements, by element index.
     namespaces: Vec<(u32, Arc<[NamespaceBinding]>)>,
     /// Whether the tree has no document node: its one top-level node is its root.
@@ -1292,7 +1298,7 @@ impl TreeBuilder {
         Self {
             records: vec![Record::new(NodeKind::Document, NONE, NONE, NONE, 0, (0, 0))],
             names: Vec::new(),
-            name_ids: HashMap::new(),
+            name_ids: KeyedMap::default(),
             namespaces: Vec::new(),
             parentless: false,
             source_len: 0,
@@ -1714,7 +1720,7 @@ fn xml_error(e: &einvoice_xml::Error) -> DocumentError {
 /// names the reader gives only live until its next event.
 struct Namespaces<'a> {
     input: &'a str,
-    ids: HashMap<Box<str>, u32>,
+    ids: KeyedMap<Box<str>, u32>,
     /// The last namespace name looked up, when it is a slice of the input (whose
     /// content its address and length then identify): its offset, length and number.
     last: Option<(usize, usize, u32)>,
@@ -1724,7 +1730,7 @@ impl<'a> Namespaces<'a> {
     fn new(input: &'a str) -> Self {
         Self {
             input,
-            ids: HashMap::new(),
+            ids: KeyedMap::default(),
             last: None,
         }
     }
@@ -1762,14 +1768,14 @@ type NameKey<'a> = (&'a str, &'a str, u32);
 /// The names of a parsed document in the builder's table, by [`NameKey`].
 struct Names<'a> {
     namespaces: Namespaces<'a>,
-    ids: HashMap<NameKey<'a>, u32>,
+    ids: KeyedMap<NameKey<'a>, u32>,
 }
 
 impl<'a> Names<'a> {
     fn new(input: &'a str) -> Self {
         Self {
             namespaces: Namespaces::new(input),
-            ids: HashMap::new(),
+            ids: KeyedMap::default(),
         }
     }
 

@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Write as _};
-use std::hash::{BuildHasherDefault, DefaultHasher, Hash as _, Hasher};
+use std::hash::{BuildHasher as _, BuildHasherDefault, Hasher};
+
+use einvoice_xml::KeyedState;
 
 use einvoice_xpath::QName;
 
@@ -257,6 +259,8 @@ pub(crate) struct CompactBuilder {
     /// The distinct pieces by the hash of their text. A piece whose hash is that of
     /// another text is stored as a new distinct piece, not indexed.
     index: HashMap<u64, u32, BuildHasherDefault<HashKey>>,
+    /// The keys of the hashes of the pieces, which `index` takes as they are.
+    keys: KeyedState,
 }
 
 impl CompactBuilder {
@@ -265,9 +269,7 @@ impl CompactBuilder {
         if piece.is_empty() {
             return Ok(());
         }
-        let mut hasher = DefaultHasher::new();
-        piece.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = self.keys.hash_one(piece);
         let id = match self.index.entry(hash) {
             Entry::Occupied(entry) if self.output.piece(*entry.get()) == piece => *entry.get(),
             Entry::Occupied(_) => self.output.add(piece)?,

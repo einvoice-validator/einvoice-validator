@@ -6,9 +6,10 @@
 //! ranked and indexed by the kind and name of the nodes they can match.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use einvoice_xml::KeyedMap;
 use einvoice_xpath::{
     self as ast, Avt, AvtPart, Expr, NamespaceMap, Occurrence, QName, SequenceType, parse_expr,
 };
@@ -57,7 +58,7 @@ pub struct Executable {
 }
 
 /// Numbers of names, by local name and namespace.
-pub(crate) type RuleNames = HashMap<String, Vec<(Option<String>, u32)>>;
+pub(crate) type RuleNames = KeyedMap<String, Vec<(Option<String>, u32)>>;
 
 /// The number of an expanded name in `names`, if it has one.
 pub(crate) fn rule_name_number(names: &RuleNames, name: &QName) -> Option<u32> {
@@ -86,7 +87,7 @@ fn compile_modes(
 /// Numbers the names of elements and attributes that have rules of their own in the
 /// modes, and gives each mode its chains of those names by number.
 fn number_rule_names(modes: &mut [CompiledMode]) -> RuleNames {
-    let mut names = RuleNames::new();
+    let mut names = RuleNames::default();
     let mut count = 0_u32;
     for mode in modes.iter_mut() {
         for attribute in [false, true] {
@@ -467,7 +468,7 @@ fn certain_kinds(alternatives: &[pattern::Alternative], keys: &[pattern::Key]) -
 }
 
 /// Rule ranks of elements or attributes by local name, then namespace.
-type ByName = HashMap<String, Vec<(Option<String>, Vec<u32>)>>;
+type ByName = KeyedMap<String, Vec<(Option<String>, Vec<u32>)>>;
 
 /// The rules of a mode and Saxon's rule chains: the ranks of the rules that can match
 /// nodes of one name (elements, attributes), of one kind, or of any kind, each chain in

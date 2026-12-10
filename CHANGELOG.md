@@ -123,9 +123,27 @@ against.
   warm-up: CEN CII (832 documents) 0.426 to 0.405 s, CEN UBL (1656 documents) 1.169 to
   1.148 s. The JSON output of both jobs is unchanged, byte for byte. The KoSIT rule sets,
   whose validations read the text the most times, were not measured.
+- The tables whose keys come from a document are hashed with random keys but without
+  SipHash (#55): the names, namespace names and IDs of the tree and its index of elements
+  in `einvoice-xpath-eval`, the namespace scopes of the reader of `einvoice-xml`, the
+  rule names and the strings of the compact result of `einvoice-xslt-exec`. Their hash,
+  `einvoice_xml::KeyedState`, multiplies pairs of 64-bit words of the key, one XORed with
+  the hash so far, which starts as a random key, the other with a second random key (both
+  taken from the standard library's `RandomState`), and folds each 128-bit product into 64
+  bits: without the keys, a document cannot choose names that fall into the same bucket,
+  as with SipHash-1-3 before (the strings of the compact result were hashed with fixed
+  keys). No new dependency.
+
+  Profile of the validation of `CII_example4.xml` (`cen-cii`) in a loop: hashing took 4.4 %
+  of the samples with SipHash and takes 1.2 %. Whole job, measured as above: CEN CII 0.436
+  to 0.426 s, CEN UBL 1.228 to 1.214 s; with the change above, from the version before
+  both, 0.477 to 0.446 s and 1.265 to 1.220 s. The JSON output and the SVRL reports
+  (`--format svrl`) of both jobs are unchanged, byte for byte.
 
 ### Added
 
+- `einvoice_xml::KeyedState`, the `BuildHasher` of the tables whose keys come from a
+  document, with `KeyedHasher`, `KeyedMap` and `KeyedSet`.
 - `einvoice_xpath_eval::TreeSizes`, which counts the nodes and the text of the tree of a
   document from the events of a reader; `Document::parse_sized`, which builds the tree in
   one pass from those sizes (and counts them again when they are not those of the text);
